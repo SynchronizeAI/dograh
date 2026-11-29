@@ -150,6 +150,13 @@ TELEPHONY_WS_TOKEN_SECRET = os.getenv("TELEPHONY_WS_TOKEN_SECRET") or None
 TELEPHONY_WS_TOKEN_ENFORCE = (
     os.getenv("TELEPHONY_WS_TOKEN_ENFORCE", "false").lower() == "true"
 )
+# Telephony configuration ids that /telephony/initiate-call may dial from. Ids
+# stay strings so a malformed entry refuses instead of failing at import.
+INTERNAL_TELEPHONY_CONFIG_IDS = {
+    i.strip()
+    for i in os.getenv("INTERNAL_TELEPHONY_CONFIG_IDS", "").split(",")
+    if i.strip()
+}
 
 # Logging configuration
 LOG_FILE_PATH = os.getenv("LOG_FILE_PATH", None)

@@ -460,6 +460,7 @@ async def test_supervisor_release_watches_followup_before_a_stuck_agent_queue(re
     await asyncio.wait_for(response.llm.requested.wait(), 1)
     response.engine.active_agent.workflow = SimpleNamespace(start_node_id="start")
     opening = response.engine.speech_playback.create()
+    opening.has_output = True
     opening.finish(PlaybackOutcome.INTERRUPTED)
     response.engine.queue_node_opening = AsyncMock(
         return_value=NodeOpeningResult("greeting", opening)

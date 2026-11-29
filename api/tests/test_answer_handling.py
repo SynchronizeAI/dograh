@@ -280,7 +280,15 @@ async def test_leave_message_policy_reports_missing_message_as_playback_failure(
 
 
 RELEASE = AnswerVerdict(AnswerAction.RELEASE, "human_turn", MachineSubtype.CONVERSATION)
-UNHEARD = ["raises", "none", "failed", "timed_out", "skipped", "closed"]
+UNHEARD = [
+    "raises",
+    "none",
+    "failed",
+    "timed_out",
+    "skipped",
+    "closed",
+    "interrupted_without_output",
+]
 RECORDING = SimpleNamespace(audio=b"\0\0" * 160, transcript="AI")
 NOTICE = AnswerMessage(recording_pk=7)
 
@@ -302,8 +310,14 @@ def notice_call(kind, *, recording=RECORDING, verdicts=(RELEASE,), **settings):
         engine.queue_node_opening = AsyncMock(return_value=NodeOpeningResult(kind))
     else:
         speech = engine.speech_playback.create(greeting=True, timeout=30)
+        if kind == "interrupted":
+            speech.has_output = True
         if kind != "stalled":  # never audible, never finished
-            speech.finish(PlaybackOutcome(kind))
+            speech.finish(
+                PlaybackOutcome.INTERRUPTED
+                if kind == "interrupted_without_output"
+                else PlaybackOutcome(kind)
+            )
         engine.queue_node_opening = AsyncMock(
             return_value=NodeOpeningResult("greeting", speech)
         )
@@ -510,6 +524,7 @@ async def test_realtime_provisional_opening_answers_held_turn_after_interruption
         llm.queue_frame.side_effect = followup
         supervisor._speech_started()
         if interrupted:
+            speech.has_output = True
             await engine.speech_playback.before_output(None, InterruptionFrame())
             await asyncio.sleep(0)
             assert supervisor.blocks_workflow

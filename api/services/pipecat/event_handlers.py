@@ -472,6 +472,7 @@ def register_event_handlers(
         discard = opening_notice_unplayed(gathered_context)
         if discard:
             gathered_context.pop("answer_supervisor", None)  # holds caller words
+            gathered_context.pop("tool_results", None)
         final_extraction = {} if discard else engine.final_extraction_metadata()
 
         # Store disposition code in workflow for dynamic filtering

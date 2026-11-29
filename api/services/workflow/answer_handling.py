@@ -26,7 +26,6 @@ ANSWER_TERMINAL_REASONS = (
 )
 
 OPENING_FIRST_AUDIO_SECONDS = 5  # then the playback's own deadline bounds it
-_HEARD = (PlaybackOutcome.PLAYED, PlaybackOutcome.INTERRUPTED)
 
 
 def opening_notice_unplayed(context: dict | None) -> bool:
@@ -130,7 +129,13 @@ async def _play_opening(
         heard = (
             result.action in ("greeting", "llm")
             and speech is not None
-            and speech.outcome in _HEARD
+            and (
+                speech.outcome is PlaybackOutcome.PLAYED
+                or (
+                    speech.outcome is PlaybackOutcome.INTERRUPTED
+                    and speech.has_output
+                )
+            )
         )
     except TimeoutError:
         logger.warning("Supervised opening was not audible in time")

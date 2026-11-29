@@ -66,6 +66,7 @@ transcript does not match, the prepared reply is discarded. Speculative tool
 calls are cancelled and retried against the committed transcript; they do not
 execute before commit. A configured no-output LLM fallback timer starts at
 commit, so speculative waiting does not trigger an early hedge.
+The timer applies to live turns only; background calls such as variable extraction switch to the backup on error alone.
 
 `eager_eot_threshold` defaults to `0.5` and can be set from `0.3` to `0.7`.
 It must be lower than the committed-turn threshold, `eot_threshold`, which

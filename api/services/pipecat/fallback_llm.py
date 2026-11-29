@@ -179,8 +179,8 @@ class FallbackLLMProcessor(LLMService):
     async def run_inference(self, context, **kwargs):
         # Extraction/QA callers use services before pipeline setup, so these
         # tasks have a local lifetime and are always joined here. Non-streamed
-        # APIs expose output only when the complete answer is available.
-        started = time.monotonic()
+        # APIs expose output only when the complete answer is available, so
+        # the no_output hedge (live turns only) never applies; errors do.
         tasks: dict[int, asyncio.Task] = {}
         errors: dict[int, Exception] = {}
 
@@ -214,24 +214,10 @@ class FallbackLLMProcessor(LLMService):
                 error_index = self._routes.get("error")
                 if errors and error_index is not None and error_index not in tasks:
                     launch(error_index)
-                slow_index = self._routes.get("no_output")
-                remaining = None
-                if (
-                    slow_index is not None
-                    and slow_index not in tasks
-                    and not tasks[0].done()
-                ):
-                    assert self._fallback_after_secs is not None
-                    remaining = self._fallback_after_secs - (time.monotonic() - started)
-                    if remaining <= 0:
-                        launch(slow_index)
-                        remaining = None
                 pending = [task for task in tasks.values() if not task.done()]
                 if not pending:
                     raise errors[0]
-                await asyncio.wait(
-                    pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
-                )
+                await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
         finally:
 
             async def close():

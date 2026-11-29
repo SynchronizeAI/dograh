@@ -563,6 +563,40 @@ async def test_runtime_instructions_reach_both_and_inference_uses_primary(
 
 
 @pytest.mark.asyncio
+async def test_background_inference_does_not_hedge_a_slow_primary(harness, monkeypatch):
+    async def slow(*_, **__):
+        await asyncio.sleep(0.1)  # well past the 20 ms no_output threshold
+        return "primary answer"
+
+    backup = AsyncMock(return_value="backup answer")
+    monkeypatch.setattr(harness.llm.primary, "run_inference", slow)
+    monkeypatch.setattr(harness.llm._services[1], "run_inference", backup)
+    assert await harness.llm.run_inference(LLMContext()) == "primary answer"
+    backup.assert_not_awaited()
+    assert harness.llm.fallback_metrics == {"started": 0, "won": 0}
+
+
+@pytest.mark.asyncio
+async def test_background_inference_error_uses_backup(harness, monkeypatch):
+    primary = AsyncMock(side_effect=ConnectionError("primary"))
+    backup = AsyncMock(return_value="backup answer")
+    monkeypatch.setattr(harness.llm.primary, "run_inference", primary)
+    monkeypatch.setattr(harness.llm._services[1], "run_inference", backup)
+    assert await harness.llm.run_inference(LLMContext()) == "backup answer"
+    backup.assert_awaited_once()
+    assert harness.llm.fallback_metrics == {"started": 1, "won": 1}
+
+
+@pytest.mark.asyncio
+async def test_live_turn_still_hedges_a_silent_primary(harness, monkeypatch):
+    primary, backup = Stream(asyncio.Event()), Stream(chunk("backup"))
+    install_streams(harness, monkeypatch, primary, backup)
+    assert await generate(harness) == ["backup"]
+    assert backup.started.is_set()
+    assert harness.llm.fallback_metrics == {"started": 1, "won": 1}
+
+
+@pytest.mark.asyncio
 async def test_backup_ttfb_includes_delay(harness, monkeypatch):
     install_streams(
         harness, monkeypatch, Stream(asyncio.Event()), Stream(chunk("backup"))

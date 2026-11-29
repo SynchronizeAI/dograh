@@ -463,8 +463,7 @@ async def test_one_shot_inference_filters_metadata_before_pipeline_setup(monkeyp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("trigger", ["error", "no_output"])
-async def test_one_shot_inference_fallback_before_pipeline_setup(monkeypatch, trigger):
+async def test_one_shot_inference_fallback_before_pipeline_setup(monkeypatch):
     # Use real LLM services: one-shot consumers never set up a frame pipeline.
     primary = create_llm_service_from_provider(
         "openai", "gpt-4.1", "test", enable_direct_mode=True
@@ -476,21 +475,16 @@ async def test_one_shot_inference_fallback_before_pipeline_setup(monkeypatch, tr
 
     async def failure(*args, **kwargs):
         try:
-            if trigger == "error":
-                raise RuntimeError("billing failed")
-            await asyncio.Event().wait()
+            raise RuntimeError("billing failed")
         finally:
             closed.set()
 
     monkeypatch.setattr(primary, "run_inference", failure)
     infer = AsyncMock(return_value='{"answer": "recovered"}')
     monkeypatch.setattr(backup, "run_inference", infer)
-    condition = (
-        ErrorCondition()
-        if trigger == "error"
-        else NoOutputCondition.model_construct(after_ms=20)
+    llm = FallbackLLMProcessor(
+        primary, routes=[FallbackRoute(ErrorCondition(), backup)]
     )
-    llm = FallbackLLMProcessor(primary, routes=[FallbackRoute(condition, backup)])
     schema = {"type": "object", "properties": {"answer": {"type": "string"}}}
     try:
         assert (

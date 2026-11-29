@@ -411,6 +411,19 @@ async def test_missed_deadline_stops_the_late_opening_before_the_notice(monkeypa
 
 
 @pytest.mark.asyncio
+async def test_failed_drain_after_late_opening_ends_without_playing_notice(monkeypatch):
+    monkeypatch.setattr(answer_handling, "OPENING_FIRST_AUDIO_SECONDS", 0.05)
+    engine, supervisor, _ = notice_call("stalled", opening_notice=NOTICE)
+    engine.interrupt_screening_reply = AsyncMock(return_value=False)
+
+    await asyncio.wait_for(handle_answer(engine, supervisor), 1)
+
+    assert_ended(engine, supervisor)
+    engine.interrupt_screening_reply.assert_awaited_once()
+    engine._fetch_recording_audio.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_machine_drop_without_an_opening_leaves_the_notice_pending():
     drop = AnswerVerdict(AnswerAction.DROP, "voicemail", MachineSubtype.VOICEMAIL)
     engine, supervisor, _ = make_call([drop])

@@ -140,13 +140,20 @@ async def _play_opening(
     if not heard:
         notice = "failed"
         fixed = supervisor.config.opening_notice.model_copy(update={"text": ""})
+        fallback_safe = True
         try:
             if speech:
                 speech.finish(PlaybackOutcome.TIMED_OUT)  # no-op once resolved
                 if not engine.is_call_disposed():
                     # A late opening must not be heard after the notice.
-                    await engine.interrupt_screening_reply()
-            if await _speak(engine, fixed):
+                    try:
+                        fallback_safe = await engine.interrupt_screening_reply()
+                    except Exception as error:
+                        logger.warning(
+                            "Could not stop late opening ({})", type(error).__name__
+                        )
+                        fallback_safe = False
+            if fallback_safe and await _speak(engine, fixed):
                 notice = "fallback"
         except Exception as error:
             logger.warning("Opening notice fallback failed ({})", type(error).__name__)

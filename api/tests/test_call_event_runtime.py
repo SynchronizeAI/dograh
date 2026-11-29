@@ -115,7 +115,12 @@ async def test_existing_observer_feeds_separate_recorder_before_rtf_filters():
         ws_sender=AsyncMock(), logs_buffer=logs, call_event_recorder=recorder
     )
     error = ErrorFrame("failure")
-    frames = [InterruptionFrame(), TranscriptionFrame("", "user", "timestamp"), error]
+    transcript = "Private caller transcript"
+    frames = [
+        InterruptionFrame(),
+        TranscriptionFrame(transcript, "user", "timestamp", finalized=True),
+        error,
+    ]
     for frame in frames:
         direction = (
             FrameDirection.DOWNSTREAM
@@ -132,11 +137,23 @@ async def test_existing_observer_feeds_separate_recorder_before_rtf_filters():
         await observer.on_push_frame(data)
         await observer.on_push_frame(data)
     recorder.on_pipeline_error(error)
+    recorder.call_ended(
+        "opening_notice_failed", 1.0, end_reason="opening_notice_failed"
+    )
     assert [e.event for e in buffer.events] == [
         "interruption",
         "transcript_final",
         "pipeline_error",
+        "call_ended",
     ]
+    transcript_event = next(e for e in buffer.events if e.event == "transcript_final")
+    assert transcript_event.detail == {
+        "chars": len(transcript),
+        "empty": False,
+        "finalized": True,
+    }
+    assert buffer.events[-1].detail["reason"] == "opening_notice_failed"
+    assert transcript not in repr(buffer.events)
     # Only the existing RTF error event is persisted; no diagnostic rows leak in.
     assert all(e["type"].startswith("rtf-") for e in logs.get_events())
     assert all("event" not in e for e in logs.get_events())

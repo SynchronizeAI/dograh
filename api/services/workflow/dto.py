@@ -370,10 +370,12 @@ class StartCallNodeData(
         ui_type=PropertyType.boolean,
         display_name="Allow Greeting Interruption",
         description=(
-            "Let the caller interrupt the opening greeting. When off, caller speech "
-            "is retained until the greeting finishes. Applies to cascade and "
-            "realtime openings. Realtime uses provider or local speech detection "
-            "according to the adapter when interruptions are allowed."
+            "Let the caller interrupt the opening greeting. When off, the greeting "
+            "plays in full and caller speech of at least the minimum word count is "
+            "answered right after it; shorter interjections get no reply. Applies "
+            "to cascade and realtime openings. Realtime uses provider or local "
+            "speech detection according to the adapter when interruptions are "
+            "allowed."
         ),
     )
     greeting_interrupt_min_words: int = spec_field(

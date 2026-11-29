@@ -1715,7 +1715,7 @@ async def test_greeting_interrupted_before_output_is_excluded_from_context_and_l
 @pytest.mark.parametrize(
     "supervised, enabled", [(False, False), (True, False), (True, True)]
 )
-async def test_disabled_greeting_interruption_keeps_background_speech_without_reply(
+async def test_disabled_greeting_interruption_answers_speech_once_after_playback(
     simple_workflow, greeting_type, supervised, enabled
 ):
     async with late_call(
@@ -1734,11 +1734,14 @@ async def test_disabled_greeting_interruption_keeps_background_speech_without_re
         call.output.resume.set()
         await asyncio.wait_for(call.action, 3)
         assert await call.engine.drain_call_pipeline()
-        assert call.llm.get_current_step() == opening_generations
         assert call.speech.outcome is PlaybackOutcome.PLAYED
-        assert call.context.messages == [
-            {"role": "user", "content": "Please help me. With my account."},
+        await until(lambda: call.llm.get_current_step() == opening_generations + 1)
+        await asyncio.sleep(0.3)
+        assert await call.engine.drain_call_pipeline()
+        assert call.llm.get_current_step() == opening_generations + 1
+        assert call.generation_messages[-1] == [
             {"role": "assistant", "content": "Welcome."},
+            {"role": "user", "content": "Please help me. With my account."},
         ]
         events = await call.persisted()
         assert [
@@ -1747,8 +1750,6 @@ async def test_disabled_greeting_interruption_keeps_background_speech_without_re
             if event["type"] == "rtf-user-transcription"
         ] == ["Please help me. With my account."]
         assert call.output.interruptions == 0
-        await call.say("Are you there?")
-        await until(lambda: call.llm.get_current_step() == opening_generations + 1)
 
 
 @pytest.mark.asyncio
@@ -1818,3 +1819,67 @@ async def test_partially_delivered_greeting_matches_context_and_transcript(
             if event["type"] in {"rtf-user-transcription", "rtf-bot-text"}
         ]
         assert transcripts[:2] == ["Hi", "Wait please."]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supervised", [False, True])
+async def test_final_arriving_after_protected_greeting_is_answered_once(
+    simple_workflow, supervised
+):
+    async with late_call(
+        simple_workflow, "audio", allow_greeting_interrupt=False, supervised=supervised
+    ) as call:
+        await call.start()
+        await call.partial("Can you")
+        await call.worker.queue_frame(ProposedUserStoppedSpeakingFrame())
+        await until(lambda: call.engine.greeting._speech_start is None)
+        call.output.resume.set()
+        await until(lambda: call.speech.done)
+        assert await call.engine.drain_call_pipeline()
+        await call.stop("Can you help me?")
+        await asyncio.wait_for(call.action, 3)
+        assert await call.engine.drain_call_pipeline()
+        await until(lambda: call.llm.get_current_step() == 1)
+        await asyncio.sleep(0.3)
+        assert call.llm.get_current_step() == 1
+        assert call.generation_messages[-1] == [
+            {"role": "assistant", "content": "Welcome."},
+            {"role": "user", "content": "Can you help me?"},
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supervised", [False, True])
+@pytest.mark.parametrize(
+    "notice, heard, answered",
+    [
+        ("Welcome to the clinic today.", "Welcome to the clinic.", False),
+        (
+            (
+                "에이스상사에 전화 주셔서 감사해요. AI 비서예요. 이 통화는 녹음돼요. "
+                "무엇을 도와드릴까요?"
+            ),
+            "AI 비서에요 이 통화는 녹음 돼요",
+            False,
+        ),
+        ("Thanks for calling. How can I help you today?", "Can you help me?", True),
+    ],
+)
+async def test_echo_of_the_notice_gets_no_reply_but_a_request_does(
+    simple_workflow, supervised, notice, heard, answered
+):
+    async with late_call(
+        simple_workflow,
+        "text",
+        opening_text=notice,
+        allow_greeting_interrupt=False,
+        supervised=supervised,
+    ) as call:
+        await call.say(heard)
+        call.output.resume.set()
+        await asyncio.wait_for(call.action, 3)
+        assert await call.engine.drain_call_pipeline()
+        if answered:
+            await until(lambda: call.llm.get_current_step() == 1)
+        await asyncio.sleep(0.3)
+        assert call.llm.get_current_step() == int(answered)

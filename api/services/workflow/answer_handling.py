@@ -121,12 +121,17 @@ async def _play_opening(
             wait_for_playback=False,
             mute_user=False,
             opening_context=context,
+            fallback_on_greeting_failure=False,
         )
         if speech := result.playback:
             async with asyncio.timeout(OPENING_FIRST_AUDIO_SECONDS):
                 await speech.first_output.wait()
             await speech.wait()
-        heard = result.action != "none" and (speech is None or speech.outcome in _HEARD)
+        heard = (
+            result.action in ("greeting", "llm")
+            and speech is not None
+            and speech.outcome in _HEARD
+        )
     except TimeoutError:
         logger.warning("Supervised opening was not audible in time")
     except Exception as error:

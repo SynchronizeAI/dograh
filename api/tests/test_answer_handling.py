@@ -31,7 +31,12 @@ def make_call(verdicts, **settings):
     engine = PipecatEngine(workflow=None, call_context_vars={}, workflow_run_id=1)
     engine.active_agent.workflow = SimpleNamespace(start_node_id="start")
     engine.call_worker = SimpleNamespace(queue_frame=AsyncMock())
-    engine.queue_node_opening = AsyncMock(return_value=NodeOpeningResult("greeting"))
+    speech = engine.speech_playback.create(greeting=True, timeout=30)
+    speech.has_output = True
+    speech.finish(PlaybackOutcome.PLAYED)
+    engine.queue_node_opening = AsyncMock(
+        return_value=NodeOpeningResult("greeting", speech)
+    )
     engine.drain_call_pipeline = AsyncMock(return_value=True)
     engine.end_call_with_reason = AsyncMock()
     engine.playback_wait = AsyncMock(return_value=True)
@@ -293,8 +298,8 @@ def notice_call(kind, *, recording=RECORDING, verdicts=(RELEASE,), **settings):
     engine._transport_output = SimpleNamespace(queue_frame=AsyncMock())
     if kind == "raises":
         engine.queue_node_opening = AsyncMock(side_effect=RuntimeError("down"))
-    elif kind == "none":
-        engine.queue_node_opening = AsyncMock(return_value=NodeOpeningResult("none"))
+    elif kind in ("none", "greeting_failed"):
+        engine.queue_node_opening = AsyncMock(return_value=NodeOpeningResult(kind))
     else:
         speech = engine.speech_playback.create(greeting=True, timeout=30)
         if kind != "stalled":  # never audible, never finished
@@ -423,6 +428,17 @@ async def test_heard_opening_goes_on_without_the_notice_recording(kind):
     engine.end_call_with_reason.assert_not_awaited()
     supervisor.release.assert_called_once()
     assert engine._gathered_context["opening_notice"] == "played"
+
+
+@pytest.mark.asyncio
+async def test_supervised_opening_does_not_accept_llm_fallback_for_failed_recording():
+    engine, supervisor, _ = notice_call("greeting_failed", opening_notice=NOTICE)
+    await asyncio.wait_for(handle_answer(engine, supervisor), 1)
+    assert engine.queue_node_opening.await_args.kwargs[
+        "fallback_on_greeting_failure"
+    ] is False
+    assert engine._gathered_context["opening_notice"] == "fallback"
+    engine.call_worker.queue_frame.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -66,7 +66,7 @@ For any user question that falls outside your recordings, the agent automaticall
 
 ## Opening notice fallback
 
-Set `workflow_configurations.voicemail_detection.opening_notice` to `{"recording_pk": <recording id>}` (a recording from the **Recordings** page) so a call whose opening fails or is not audible within 5 seconds of being requested still plays your AI and recording notice, with no TTS. If that recording cannot play either, or none is set, the call ends.
+Set `workflow_configurations.voicemail_detection.opening_notice` to `{"recording_id": "<recording ID shown on the Recordings page>"}` so a call whose opening fails or produces no first audio within 5 seconds after agent startup still plays your AI and recording notice, with no TTS. If that recording cannot play either, or none is set, the call ends.
 
 This covers cascade calls under answer supervision. Speech-to-speech (realtime) calls are not covered.
 

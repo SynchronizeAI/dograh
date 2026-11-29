@@ -439,6 +439,79 @@ class TestStartGreeting:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("recording_source", ["workflow", "override"])
+    @pytest.mark.parametrize("fetcher_available", [True, False])
+    async def test_failed_recording_greeting_can_skip_llm_fallback_when_supervised(
+        self, audio_workflow: WorkflowGraph, recording_source, fetcher_available
+    ):
+        llm = Mock()
+        llm.queue_frame = AsyncMock()
+        if recording_source == "workflow":
+            audio_workflow.nodes[audio_workflow.start_node_id].greeting_recording_id = (
+                "17"
+            )
+            context_vars = {}
+            expected_fetch = {"recording_pk": 17}
+        else:
+            context_vars = {
+                "greeting_override": {
+                    "type": "audio",
+                    "recording_id": "opening-recording",
+                }
+            }
+            expected_fetch = {"recording_id": "opening-recording"}
+        engine = PipecatEngine(
+            llm=llm,
+            context=LLMContext(),
+            workflow=audio_workflow,
+            call_context_vars=context_vars,
+            workflow_run_id=1,
+        )
+        engine.set_transport_output(Mock(queue_frame=AsyncMock()))
+        if fetcher_available:
+            engine.set_fetch_recording_audio(
+                AsyncMock(side_effect=OSError("missing"))
+            )
+
+        result = await engine.queue_node_opening(
+            node_id=audio_workflow.start_node_id,
+            previous_node_id=None,
+            generate_if_no_greeting=True,
+            fallback_on_greeting_failure=False,
+        )
+
+        assert result.action == "greeting_failed"
+        if fetcher_available:
+            engine._fetch_recording_audio.assert_awaited_once_with(**expected_fetch)
+        llm.queue_frame.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_failed_recording_greeting_keeps_default_llm_fallback(
+        self, audio_workflow: WorkflowGraph
+    ):
+        audio_workflow.nodes[audio_workflow.start_node_id].greeting_recording_id = "17"
+        llm = Mock()
+        llm.queue_frame = AsyncMock()
+        engine = PipecatEngine(
+            llm=llm,
+            context=LLMContext(),
+            workflow=audio_workflow,
+            call_context_vars={},
+            workflow_run_id=1,
+        )
+        engine.set_transport_output(Mock(queue_frame=AsyncMock()))
+        engine.set_fetch_recording_audio(AsyncMock(side_effect=OSError("missing")))
+
+        result = await engine.queue_node_opening(
+            node_id=audio_workflow.start_node_id,
+            previous_node_id=None,
+            generate_if_no_greeting=True,
+        )
+
+        assert result.action == "llm"
+        llm.queue_frame.assert_awaited_once()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("is_realtime", [False, True])
     async def test_recorded_greeting_is_committed_as_its_own_turn(
         self, is_realtime, text_workflow: WorkflowGraph

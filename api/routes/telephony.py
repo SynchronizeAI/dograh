@@ -926,7 +926,9 @@ async def handle_inbound_run(request: Request):
                 TelephonyError.SIGNATURE_VALIDATION_FAILED
             )
 
-        logger.info(f"/inbound/run signature verified for {provider_class.PROVIDER_NAME}")
+        logger.info(
+            f"/inbound/run signature verified for {provider_class.PROVIDER_NAME}"
+        )
 
         if provider_class.PROVIDER_NAME == WorkflowRunMode.KOREAAITEL.value:
             existing_run = await db_client.get_workflow_run_by_call_id(

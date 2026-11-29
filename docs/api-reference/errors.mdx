@@ -35,7 +35,7 @@ For request validation failures (status `422`), `detail` is an array of field-le
 |---|---|---|
 | `400` | Bad Request | Missing required fields, invalid parameter values, unsupported operation |
 | `401` | Unauthorized | Missing auth header, invalid or expired API key or JWT token |
-| `403` | Forbidden | Valid credentials but the resource belongs to a different organization |
+| `403` | Forbidden | Valid credentials but the resource belongs to a different organization, or `POST /telephony/initiate-call` uses a configuration not allowed for test calls; see [Environment Variables](/developer/environment-variables) |
 | `404` | Not Found | Resource ID does not exist or is not accessible to your organization |
 | `409` | Conflict | Duplicate resource (e.g., email already registered) |
 | `422` | Unprocessable Entity | Request body or query parameter failed schema validation |

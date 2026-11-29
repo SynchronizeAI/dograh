@@ -63,9 +63,9 @@ You can set different interruption behavior for each node. For example, disable 
 | Interruption | Bot Speaking | User Speaks | Result |
 |---|---|---|---|
 | Enabled | Yes | Yes | Bot stops, processes user input |
-| Disabled | Yes | Yes | Bot continues, user input is ignored until bot finishes |
+| Disabled | Yes | Yes | Bot continues; see [Start Call](../voice-agent/start-call#fields) for greeting behavior. |
 | Either | No | Yes | User input is processed normally |
 
-When interruption is disabled, the platform mutes the user's audio input while the bot is speaking. Once the bot finishes, the microphone is automatically unmuted and the user can respond normally.
+When interruption is disabled, caller speech does not cut off playback. Once it finishes, the caller can respond normally. Start Call has separate handling for speech during its greeting; see [Start Call](../voice-agent/start-call#fields).
 
 For a call's idle reminder, if the caller starts speaking before its audio becomes audible, Dograh removes the unplayed reminder from the context used for the caller's next reply. Once reminder audio begins, the workflow's usual interruption behavior applies.

@@ -34,6 +34,11 @@ from pipecat.turns.user_start.base_user_turn_start_strategy import (
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 
 
+def _trigrams(text: str) -> set[str]:
+    chars = "".join(c for c in text.lower() if c.isalnum())
+    return {chars[i : i + 3] for i in range(len(chars) - 2)}
+
+
 class GreetingUserTurnStartStrategy(BaseUserTurnStartStrategy):
     """Retain short utterances without opening a turn during protected playback."""
 
@@ -41,6 +46,7 @@ class GreetingUserTurnStartStrategy(BaseUserTurnStartStrategy):
         super().__init__()
         self.speech = speech
         self.has_input = False
+        self.longest_words = 0
         self.started_at: str | None = None
         self.stopped_at: str | None = None
 
@@ -57,6 +63,7 @@ class GreetingUserTurnStartStrategy(BaseUserTurnStartStrategy):
             self.stopped_at = datetime.now(UTC).isoformat(timespec="milliseconds")
         if isinstance(frame, (TranscriptionFrame, InterimTranscriptionFrame)):
             self.has_input = self.has_input or bool(frame.text.strip())
+            self.longest_words = max(self.longest_words, len(frame.text.split()))
             if (
                 not self.speech.done
                 and self.speech.allow_interrupt
@@ -180,6 +187,10 @@ class GreetingController:
                 if (
                     strategy.speech.outcome is PlaybackOutcome.PLAYED
                     and not self._speech_start
+                    and (
+                        strategy.speech.allow_interrupt
+                        or not self._deserves_reply(user.aggregation_string(), strategy)
+                    )
                 ):
                     await self._consume_background_turn(user, strategy)
                 else:
@@ -231,6 +242,23 @@ class GreetingController:
             and self._greeting_strategy.speech.done
         ):
             await self._update_strategies(user, Frame())
+
+    def _deserves_reply(
+        self, text: str, strategy: GreetingUserTurnStartStrategy
+    ) -> bool:
+        """Speech that would have interrupted the greeting is answered after it.
+
+        One-word interjections ("Hello?") stay background, and so does anything
+        that mostly repeats the notice itself (line echo). Echo is matched on
+        letter trigrams so spacing and particle variance in transcripts of
+        languages such as Korean does not hide it.
+        """
+        speech = strategy.speech
+        if strategy.longest_words < speech.interrupt_min_words:
+            return False
+        heard = _trigrams(text)
+        notice = _trigrams(self._playback.greeting_text(speech))
+        return len(heard & notice) / max(len(heard), 1) < 0.6
 
     async def _consume_background_turn(
         self, user: LLMUserAggregator, strategy: GreetingUserTurnStartStrategy

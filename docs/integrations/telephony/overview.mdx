@@ -87,7 +87,7 @@ All telephony providers are configured from a single page in Dograh:
   allowFullScreen
 ></iframe>
 
-A single org can hold multiple configurations (for example, separate Twilio sub-accounts) and multiple phone numbers per configuration. Mark one configuration as the **default outbound** to use it for test calls and campaigns by default.
+A single org can hold multiple configurations (for example, separate Twilio sub-accounts) and multiple phone numbers per configuration. Mark one configuration as the **default outbound** to use it for campaigns and outbound requests that omit a configuration id. Workflow editor and SDK test calls also require an allowlisted configuration; see [Environment Variables](/developer/environment-variables).
 
 ### Outbound caller ID
 

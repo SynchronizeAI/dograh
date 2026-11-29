@@ -19,6 +19,7 @@ from pipecat.utils.run_context import set_current_run_id
 from pydantic import BaseModel
 from starlette.websockets import WebSocketDisconnect
 
+from api.constants import INTERNAL_TELEPHONY_CONFIG_IDS
 from api.db import db_client
 from api.db.models import UserModel
 from api.enums import CallType, WorkflowRunMode, WorkflowRunState
@@ -113,6 +114,11 @@ async def initiate_call(
             from_phone_number_id=request.from_phone_number_id,
             db=db_client,
         )
+        if str(telephony_configuration_id) not in INTERNAL_TELEPHONY_CONFIG_IDS:
+            raise HTTPException(
+                status_code=403,
+                detail="Test calls are limited to internal telephony configurations.",
+            )
         provider = await get_telephony_provider_by_id(
             telephony_configuration_id, user.selected_organization_id
         )
@@ -920,7 +926,9 @@ async def handle_inbound_run(request: Request):
                 TelephonyError.SIGNATURE_VALIDATION_FAILED
             )
 
-        logger.info(f"/inbound/run signature verified for {provider_class.PROVIDER_NAME}")
+        logger.info(
+            f"/inbound/run signature verified for {provider_class.PROVIDER_NAME}"
+        )
 
         if provider_class.PROVIDER_NAME == WorkflowRunMode.KOREAAITEL.value:
             existing_run = await db_client.get_workflow_run_by_call_id(

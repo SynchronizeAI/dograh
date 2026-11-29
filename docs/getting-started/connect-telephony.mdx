@@ -27,7 +27,7 @@ Open **Telephony** in Dograh, click **Add Configuration**, and select **Twilio**
 
 Go back to Twilio, copy your **Auth Token**, and paste it in. Keep that token private.
 
-If you want this configuration to be the default for test calls and campaigns, enable that here. For a basic setup, leave answering machine detection off, then click **Create**.
+If you want this configuration to be the default for test calls and campaigns, enable that here. Workflow editor and SDK test calls also require the configuration to be allowlisted by your deployment; see [Environment Variables](/developer/environment-variables). For a basic setup, leave answering machine detection off, then click **Create**.
 
 <Warning>
 Enable **Set as default for outbound calls** on your telephony configuration. If no default is set, API Trigger will return a `400: Telephony provider not configured for this organization` error even after a successful setup.

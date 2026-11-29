@@ -1,3 +1,4 @@
+import importlib
 import io
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, Mock, patch
@@ -15,6 +16,12 @@ from api.services.auth.depends import get_user
 from api.services.call_concurrency import CallConcurrencyLimitError
 from api.services.telephony.providers.koreaaitel.provider import KoreaAITelProvider
 from api.tests.support.phone_numbers import phone_number as _number
+
+
+@pytest.fixture(autouse=True)
+def _configuration_55_is_internal(monkeypatch):
+    """/initiate-call dials only from internal configurations; these tests use 55."""
+    monkeypatch.setattr("api.routes.telephony.INTERNAL_TELEPHONY_CONFIG_IDS", {"55"})
 
 
 def _make_test_app() -> FastAPI:
@@ -227,6 +234,51 @@ def test_initiate_call_pinned_to_an_active_number_dials_without_a_default_caller
     assert response.status_code == 200
     mock_db.get_phone_number_for_config.assert_awaited_once_with(5, 55)
     assert provider.initiate_call.await_args.kwargs["from_number"] == "+15550100005"
+
+
+def test_initiate_call_on_a_listed_internal_configuration_dials(monkeypatch):
+    monkeypatch.setattr(
+        "api.routes.telephony.INTERNAL_TELEPHONY_CONFIG_IDS", {"7", "55"}
+    )
+    response, mock_db, provider = _initiate_call_pinned_to_number_5(
+        [_number(5)], SimpleNamespace(is_active=True, address_normalized="+15550100005")
+    )
+
+    assert response.status_code == 200
+    mock_db.create_workflow_run.assert_awaited_once()
+    provider.initiate_call.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "internal_ids", [{"7", "550"}, set()], ids=["not-listed", "unset"]
+)
+def test_initiate_call_on_a_configuration_that_is_not_internal_is_refused(
+    monkeypatch, internal_ids
+):
+    monkeypatch.setattr(
+        "api.routes.telephony.INTERNAL_TELEPHONY_CONFIG_IDS", internal_ids
+    )
+    response, mock_db, provider = _initiate_call_pinned_to_number_5(
+        [_number(5)], SimpleNamespace(is_active=True, address_normalized="+15550100005")
+    )
+
+    assert response.status_code == 403
+    assert not any(ch.isdigit() for ch in response.json()["detail"])
+    mock_db.create_workflow_run.assert_not_awaited()
+    provider.initiate_call.assert_not_awaited()
+
+
+def test_internal_configuration_ids_are_read_from_the_environment(monkeypatch):
+    from api import constants
+
+    try:
+        monkeypatch.setenv("INTERNAL_TELEPHONY_CONFIG_IDS", " 7, 55 ,")
+        assert importlib.reload(constants).INTERNAL_TELEPHONY_CONFIG_IDS == {"7", "55"}
+        monkeypatch.delenv("INTERNAL_TELEPHONY_CONFIG_IDS")
+        assert importlib.reload(constants).INTERNAL_TELEPHONY_CONFIG_IDS == set()
+    finally:
+        monkeypatch.undo()
+        importlib.reload(constants)
 
 
 def test_initiate_call_pinned_to_an_unusable_number_is_refused_before_dialing():

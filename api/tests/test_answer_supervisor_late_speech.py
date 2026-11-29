@@ -1886,7 +1886,9 @@ async def test_echo_of_the_notice_gets_no_reply_but_a_request_does(
 
 
 @pytest.mark.asyncio
-async def test_interruptible_greeting_keeps_one_word_background_behavior(simple_workflow):
+async def test_interruptible_greeting_keeps_one_word_background_behavior(
+    simple_workflow,
+):
     async with late_call(
         simple_workflow,
         "text",

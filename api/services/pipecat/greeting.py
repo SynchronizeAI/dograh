@@ -189,9 +189,7 @@ class GreetingController:
                     and not self._speech_start
                     and (
                         strategy.speech.allow_interrupt
-                        or not self._deserves_reply(
-                            user.aggregation_string(), strategy
-                        )
+                        or not self._deserves_reply(user.aggregation_string(), strategy)
                     )
                 ):
                     await self._consume_background_turn(user, strategy)

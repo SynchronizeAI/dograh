@@ -48,7 +48,7 @@ export interface StartCall {
      */
     greeting_recording_id?: string;
     /**
-     * Let the caller interrupt the opening greeting. When off, the greeting plays in full and caller speech of at least the minimum word count is answered right after it; shorter interjections get no reply. Applies to cascade and realtime openings. Realtime uses provider or local speech detection according to the adapter when interruptions are allowed.
+     * Let the caller interrupt the opening greeting. When off, the greeting plays in full. In cascade (non-realtime) pipelines, caller speech during it that meets the minimum word count is answered right after it unless it mostly echoes the greeting. Realtime openings are unchanged; when interruption is allowed, realtime uses provider or local speech detection according to the adapter.
      */
     allow_greeting_interrupt?: boolean;
     /**

@@ -1883,3 +1883,24 @@ async def test_echo_of_the_notice_gets_no_reply_but_a_request_does(
             await until(lambda: call.llm.get_current_step() == 1)
         await asyncio.sleep(0.3)
         assert call.llm.get_current_step() == int(answered)
+
+
+@pytest.mark.asyncio
+async def test_interruptible_greeting_keeps_one_word_background_behavior(simple_workflow):
+    async with late_call(
+        simple_workflow,
+        "text",
+        allow_greeting_interrupt=True,
+        supervised=False,
+    ) as call:
+        await call.say("Hello?")
+        assert not call.speech.done
+        call.output.resume.set()
+        await asyncio.wait_for(call.action, 3)
+        assert await call.engine.drain_call_pipeline()
+        assert call.speech.outcome is PlaybackOutcome.PLAYED
+        assert call.llm.get_current_step() == 0
+        assert call.context.messages == [
+            {"role": "user", "content": "Hello?"},
+            {"role": "assistant", "content": "Welcome."},
+        ]

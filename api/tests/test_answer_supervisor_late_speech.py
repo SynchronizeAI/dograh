@@ -35,7 +35,7 @@ from pipecat.turns.user_stop import (
 )
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 
-from api.schemas.answer_supervisor import AnswerSupervisorConfig
+from api.schemas.answer_supervisor import AnswerMessage, AnswerSupervisorConfig
 from api.services.pipecat.agent_bridge import AgentBridgeProcessor
 from api.services.pipecat.answer_classification import MachineSubtype
 from api.services.pipecat.in_memory_buffers import InMemoryLogsBuffer
@@ -1463,7 +1463,8 @@ async def test_interrupted_greeting_waits_for_human_classification(simple_workfl
 async def test_failed_greeting_restores_normal_strategy_without_committing_context(
     simple_workflow, outcome
 ):
-    async with late_call(simple_workflow) as c:
+    notice = AnswerMessage(recording_pk=7)  # the call goes on only after a notice
+    async with late_call(simple_workflow, opening_notice=notice) as c:
         c.speech.finish(outcome)
         c.output.resume.set()
         await asyncio.wait_for(c.action, 3)

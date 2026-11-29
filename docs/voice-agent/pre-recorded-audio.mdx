@@ -63,3 +63,7 @@ For any user question that falls outside your recordings, the agent automaticall
 - **Use pro cloning services** (when available) and provide more sample audio for a higher-quality voice clone.
 - **Keep recordings concise** — short, focused clips work best for specific conversation moments.
 - **Review call recordings** after testing to identify where the transition between pre-recorded and dynamic audio can be improved.
+
+## Opening notice fallback
+
+Set `workflow_configurations.voicemail_detection.opening_notice` to `{"recording_pk": <recording id>}` (a recording from the **Recordings** page) so a call whose opening fails or is not audible within 5 seconds still plays your AI and recording notice, with no TTS. If that recording cannot play either, or none is set, the call ends. A call whose notice never played keeps no recording or transcript and runs no extraction, QA or integration handoff; its webhook carries only call metadata with `call_disposition` set to `opening_notice_failed`.

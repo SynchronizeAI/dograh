@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from api.services.pipecat import event_handlers
 from api.services.pipecat.event_handlers import register_event_handlers
 from api.services.pipecat.termination_funnel_processor import (
     TerminationFunnelProcessor,
@@ -227,3 +228,37 @@ async def test_recordings_are_skipped_when_upload_disabled(monkeypatch):
     assert uploads["bot_audio_wav"] is None
     # The transcript is a separate artifact and must still be uploaded.
     assert uploads["transcript_text"] == "hello"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "notice,kept",
+    [("pending", False), ("failed", False), ("played", True), ("fallback", True)],
+)
+async def test_call_keeps_recording_and_transcript_only_if_opening_notice_played(
+    monkeypatch, notice, kept
+):
+    buffer = SimpleNamespace(
+        contains_user_speech=lambda: True,
+        is_empty=False,
+        get_events=lambda: [{"text": "hello?"}],
+        generate_transcript_text=lambda include_end_timestamps=False: "hello",
+    )
+    uploads = await _run_pipeline_finished(
+        monkeypatch,
+        recording_upload_enabled=True,
+        logs_buffer=buffer,
+        gathered_context={
+            "opening_notice": notice,
+            "answer_supervisor": [{"transcript": "hello?"}],
+        },
+    )
+    [saved] = [
+        call.kwargs
+        for call in event_handlers.db_client.update_workflow_run.await_args_list
+        if "gathered_context" in call.kwargs
+    ]
+    context = saved["gathered_context"]
+    assert bool(uploads["mixed_audio_wav"] and uploads["transcript_text"]) is kept
+    assert ("answer_supervisor" in context) is kept
+    assert bool(saved["logs"]) is kept

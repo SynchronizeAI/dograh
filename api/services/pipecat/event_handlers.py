@@ -31,6 +31,7 @@ from api.services.pipecat.termination_funnel_processor import (
 from api.services.pipecat.tracing_config import get_trace_url
 from api.services.pipecat.transcript_log_coordinator import TranscriptLogCoordinator
 from api.services.posthog_tenant import capture_tenant_event
+from api.services.workflow.answer_handling import opening_notice_unplayed
 from api.services.workflow.initial_context import merge_external_initial_context
 from api.services.workflow.pipecat_engine import PipecatEngine
 from api.services.workflow_run_artifacts import upload_workflow_run_artifacts
@@ -467,7 +468,11 @@ def register_event_handlers(
         # copy would only be a second, worse answer.
         await engine.finish_tool_calls()
         gathered_context = await engine.get_gathered_context()
-        final_extraction = engine.final_extraction_metadata()
+        # Without the notice the call keeps only metadata and its disposition.
+        discard = opening_notice_unplayed(gathered_context)
+        if discard:
+            gathered_context.pop("answer_supervisor", None)  # holds caller words
+        final_extraction = {} if discard else engine.final_extraction_metadata()
 
         # Store disposition code in workflow for dynamic filtering
         disposition_code = gathered_context.get("mapped_call_disposition")
@@ -483,7 +488,7 @@ def register_event_handlers(
 
         # Clean up engine resources (including voicemail detector)
         integration_logs: dict[str, object] = {}
-        for runtime_session in integration_runtime_sessions or []:
+        for runtime_session in [] if discard else integration_runtime_sessions or []:
             try:
                 session_logs = await runtime_session.on_call_finished(
                     gathered_context=gathered_context
@@ -544,8 +549,10 @@ def register_event_handlers(
             list(gathered_context),
         )
 
-        logs_update: dict[str, object] = engine.final_extraction_logs()
-        if not in_memory_logs_buffer.is_empty:
+        logs_update: dict[str, object] = (
+            {} if discard else engine.final_extraction_logs()
+        )
+        if not in_memory_logs_buffer.is_empty and not discard:
             try:
                 feedback_events = in_memory_logs_buffer.get_events()
                 logs_update["realtime_feedback_events"] = feedback_events
@@ -595,10 +602,10 @@ def register_event_handlers(
             user_audio_wav = None
             bot_audio_wav = None
 
-            if not ENABLE_CALL_RECORDING_UPLOAD:
+            if discard or not ENABLE_CALL_RECORDING_UPLOAD:
                 logger.info(
-                    "Call recording upload is disabled "
-                    "(ENABLE_CALL_RECORDING_UPLOAD=false), skipping audio upload"
+                    "Call recording upload is disabled or the opening notice "
+                    "never played, skipping audio upload"
                 )
             else:
                 if not in_memory_audio_buffers.mixed.is_empty:
@@ -616,8 +623,12 @@ def register_event_handlers(
                 else:
                     logger.info("Bot audio buffer is empty, skipping upload")
 
-            transcript_text = in_memory_logs_buffer.generate_transcript_text(
-                include_end_timestamps=include_transcript_end_timestamps
+            transcript_text = (
+                None
+                if discard
+                else in_memory_logs_buffer.generate_transcript_text(
+                    include_end_timestamps=include_transcript_end_timestamps
+                )
             )
             if not transcript_text:
                 logger.info("No transcript events in logs buffer, skipping upload")

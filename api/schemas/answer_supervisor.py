@@ -111,6 +111,10 @@ class AnswerSupervisorConfig(BaseModel):
             "Caller introduction before waiting for a subscriber; empty means hang up."
         ),
     )
+    opening_notice: AnswerMessage = Field(
+        default_factory=AnswerMessage,
+        description="Recording (no TTS) played when the opening is not heard.",
+    )
 
 
 def resolve_answer_supervisor_config(
@@ -130,7 +134,10 @@ def resolve_answer_supervisor_config(
     values = (
         dict(voicemail_config)
         if voicemail_config.get("enabled", False)
-        else {"enabled": False}
+        else {
+            "enabled": False,
+            "opening_notice": voicemail_config.get("opening_notice") or {},
+        }
     )
     values["listening_window_ms"] = resolve_listening_window_ms(start_node)
     return AnswerSupervisorConfig.model_validate(values)

@@ -12,6 +12,7 @@ from api.db.models import (
     WorkflowRunModel,
 )
 from api.services.workflow.dto import WebhookNodeData
+from api.tasks import run_integrations
 from api.tasks.run_integrations import (
     _build_render_context,
     _build_webhook_payload,
@@ -23,6 +24,44 @@ from api.tasks.webhook_delivery import (
     _safe_webhook_url,
     deliver_webhook,
 )
+
+
+@pytest.mark.asyncio
+async def test_call_without_opening_notice_gets_webhooks_but_no_qa_or_vendors(
+    monkeypatch,
+):
+    hook = {
+        "id": "w",
+        "type": "webhook",
+        "position": {"x": 0, "y": 0},
+        "data": {"name": "hook", "endpoint_url": "https://example.com/hook"},
+    }
+    definition = {"nodes": [{"type": "qa"}, {"type": "tuner"}, hook]}
+    run = SimpleNamespace(
+        workflow=object(),
+        definition=SimpleNamespace(workflow_json=definition, id=1),
+        gathered_context={"opening_notice": "failed"},
+        campaign_id=None,
+    )
+    db = run_integrations.db_client
+    monkeypatch.setattr(
+        db, "get_workflow_run_with_context", AsyncMock(return_value=(run, 5))
+    )
+    monkeypatch.setattr(db, "get_configuration_value", AsyncMock(return_value=None))
+    monkeypatch.setattr(db, "ensure_public_access_token", AsyncMock(return_value="t"))
+    qa, handlers, deliver = AsyncMock(), AsyncMock(return_value={}), AsyncMock()
+    monkeypatch.setattr(run_integrations, "_run_qa_nodes", qa)
+    monkeypatch.setattr(run_integrations, "run_completion_handlers", handlers)
+    monkeypatch.setattr(run_integrations, "_enqueue_webhook_delivery", deliver)
+    monkeypatch.setattr(run_integrations, "_build_render_context", lambda *a: {})
+
+    await run_integrations.run_integrations_post_workflow_run(None, 9)
+
+    qa.assert_not_awaited()
+    sent = handlers.await_args.kwargs["context"].workflow_definition["nodes"]
+    assert sent == [hook]
+    deliver.assert_awaited_once()
+
 
 # ---------------------------------------------------------------------------
 # Payload rendering (call_disposition injection)

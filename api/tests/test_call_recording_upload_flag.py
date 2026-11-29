@@ -11,6 +11,7 @@ from api.services.pipecat.event_handlers import register_event_handlers
 from api.services.pipecat.termination_funnel_processor import (
     TerminationFunnelProcessor,
 )
+from api.services.workflow.pipecat_engine import PipecatEngine
 
 
 class _EventSource:
@@ -228,6 +229,25 @@ async def test_recordings_are_skipped_when_upload_disabled(monkeypatch):
     assert uploads["bot_audio_wav"] is None
     # The transcript is a separate artifact and must still be uploaded.
     assert uploads["transcript_text"] == "hello"
+
+
+@pytest.mark.asyncio
+async def test_call_that_ends_before_the_opening_starts_uploads_nothing(monkeypatch):
+    engine = PipecatEngine(workflow=None, call_context_vars={}, workflow_run_id=1)
+    engine.set_answer_supervisor(Mock(), Mock(), 5)  # then the call ends: no opening
+    buffer = SimpleNamespace(
+        contains_user_speech=lambda: True,
+        is_empty=False,
+        get_events=lambda: [{"text": "hello?"}],
+        generate_transcript_text=lambda include_end_timestamps=False: "hello",
+    )
+    uploads = await _run_pipeline_finished(
+        monkeypatch,
+        recording_upload_enabled=True,
+        logs_buffer=buffer,
+        gathered_context=engine._gathered_context,
+    )
+    assert not (uploads["mixed_audio_wav"] or uploads["transcript_text"])
 
 
 @pytest.mark.asyncio

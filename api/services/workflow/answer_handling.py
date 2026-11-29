@@ -111,20 +111,20 @@ async def _play_opening(
     heard, play the configured recording (no TTS); when that fails too, end the call."""
     speech = None
     heard = False
-    engine.record_context({"opening_notice": "pending"})
     try:
-        async with asyncio.timeout(OPENING_FIRST_AUDIO_SECONDS):
-            result = await engine.queue_node_opening(
-                node_id=engine.active_agent.workflow.start_node_id,
-                previous_node_id=None,
-                generate_if_no_greeting=True,
-                wait_for_playback=False,
-                mute_user=False,
-                opening_context=context,
-            )
-            if speech := result.playback:
+        # Waiting for the agent to be ready happens inside the request, so a cold
+        # start is not counted: the first-audio deadline runs from the request.
+        result = await engine.queue_node_opening(
+            node_id=engine.active_agent.workflow.start_node_id,
+            previous_node_id=None,
+            generate_if_no_greeting=True,
+            wait_for_playback=False,
+            mute_user=False,
+            opening_context=context,
+        )
+        if speech := result.playback:
+            async with asyncio.timeout(OPENING_FIRST_AUDIO_SECONDS):
                 await speech.first_output.wait()
-        if speech:
             await speech.wait()
         heard = result.action != "none" and (speech is None or speech.outcome in _HEARD)
     except TimeoutError:
@@ -133,10 +133,18 @@ async def _play_opening(
         logger.warning("Supervised opening failed ({})", type(error).__name__)
     notice = "played"
     if not heard:
-        if speech:
-            speech.finish(PlaybackOutcome.TIMED_OUT)  # no-op once resolved
+        notice = "failed"
         fixed = supervisor.config.opening_notice.model_copy(update={"text": ""})
-        notice = "fallback" if await _speak(engine, fixed) else "failed"
+        try:
+            if speech:
+                speech.finish(PlaybackOutcome.TIMED_OUT)  # no-op once resolved
+                if not engine.is_call_disposed():
+                    # A late opening must not be heard after the notice.
+                    await engine.interrupt_screening_reply()
+            if await _speak(engine, fixed):
+                notice = "fallback"
+        except Exception as error:
+            logger.warning("Opening notice fallback failed ({})", type(error).__name__)
     engine.record_context({"opening_notice": notice})
     if notice == "failed":
         await engine.end_call_with_reason(
@@ -180,6 +188,8 @@ async def _handle_answer(engine: "PipecatEngine", supervisor) -> AnswerAction | 
             if opening is not None:
                 # Wait for completion or interruption before changing playback.
                 speech = await opening
+                if engine.is_call_disposed():
+                    return  # an unheard opening ended the call; keep its disposition
             if verdict.action == AnswerAction.RELEASE:
                 if opening is None:
                     speech = await _play_opening(engine, supervisor, provisional=False)

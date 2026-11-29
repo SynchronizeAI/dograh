@@ -1210,6 +1210,8 @@ class PipecatEngine:
 
     def set_answer_supervisor(self, supervisor, user_aggregator, idle_timeout: float):
         self.answer_supervisor = supervisor
+        # Until the opening notice plays, the call keeps no recording or transcript.
+        self.record_context({"opening_notice": "pending"})
         self.greeting.on_background_turn = supervisor.observe_background_turn
         self._answer_user_aggregator = user_aggregator
         self.call_monitor.bind_user(user_aggregator, idle_timeout=idle_timeout)
@@ -1969,7 +1971,8 @@ class PipecatEngine:
         )
 
     async def interrupt_screening_reply(self) -> bool:
-        """Stop screening playback before greeting the human who picked up."""
+        """Stop queued playback and pending generation: a screening reply before
+        greeting the human who picked up, or an opening that missed its deadline."""
         await self._answer_user_aggregator.broadcast_interruption()
         return await self.drain_call_pipeline()
 

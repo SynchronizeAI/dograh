@@ -282,9 +282,13 @@ NOTICE = AnswerMessage(recording_pk=7)
 
 def notice_call(kind, *, recording=RECORDING, verdicts=(RELEASE,), **settings):
     engine, supervisor, idle = make_call(list(verdicts), **settings)
-    engine.end_call_with_reason = AsyncMock(
-        side_effect=lambda *a, **k: setattr(engine, "_call_disposed", True)
-    )
+
+    def end(reason, **_):  # like the engine: the first reason is the disposition
+        engine._call_disposed = True
+        engine._gathered_context.setdefault("call_disposition", reason)
+
+    engine.end_call_with_reason = AsyncMock(side_effect=end)
+    engine._answer_user_aggregator = SimpleNamespace(broadcast_interruption=AsyncMock())
     engine._fetch_recording_audio = AsyncMock(return_value=recording)
     engine._transport_output = SimpleNamespace(queue_frame=AsyncMock())
     if kind == "raises":
@@ -356,6 +360,58 @@ async def test_provisional_opening_that_is_unheard_ends_the_call_unreleased():
     await asyncio.wait_for(handle_answer(engine, supervisor), 1)
     assert_ended(engine, supervisor)
     supervisor.opening_finished.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_machine_verdict_queued_behind_an_unheard_opening_cannot_replace_the_disposition():
+    start = AnswerVerdict(AnswerAction.START_OPENING, "silent_window")
+    drop = AnswerVerdict(AnswerAction.DROP, "voicemail", MachineSubtype.VOICEMAIL)
+    engine, supervisor, _ = notice_call("failed", verdicts=(start, drop))
+    engine.context = LLMContext()
+    await asyncio.wait_for(handle_answer(engine, supervisor), 1)
+    assert_ended(engine, supervisor)
+    assert engine._gathered_context["call_disposition"] == "opening_notice_failed"
+
+
+@pytest.mark.asyncio
+async def test_slow_agent_start_is_not_counted_against_the_first_audio_deadline(
+    monkeypatch,
+):
+    monkeypatch.setattr(answer_handling, "OPENING_FIRST_AUDIO_SECONDS", 0.05)
+    engine, supervisor, _ = notice_call("played", opening_notice=NOTICE)
+    ready = engine.queue_node_opening.return_value
+
+    async def cold_start(**_):
+        await asyncio.sleep(0.15)  # longer than the deadline; the agent is starting
+        return ready
+
+    engine.queue_node_opening = AsyncMock(side_effect=cold_start)
+    await asyncio.wait_for(handle_answer(engine, supervisor), 1)
+    engine._fetch_recording_audio.assert_not_awaited()
+    engine.end_call_with_reason.assert_not_awaited()
+    assert engine._gathered_context["opening_notice"] == "played"
+
+
+@pytest.mark.asyncio
+async def test_missed_deadline_stops_the_late_opening_before_the_notice(monkeypatch):
+    monkeypatch.setattr(answer_handling, "OPENING_FIRST_AUDIO_SECONDS", 0.05)
+    engine, supervisor, _ = notice_call("stalled", opening_notice=NOTICE)
+    order = []
+    engine._answer_user_aggregator.broadcast_interruption.side_effect = lambda: (
+        order.append("interrupt")
+    )
+    engine._transport_output.queue_frame.side_effect = lambda _: order.append("notice")
+    await asyncio.wait_for(handle_answer(engine, supervisor), 1)
+    assert order[0] == "interrupt" and "notice" in order
+
+
+@pytest.mark.asyncio
+async def test_machine_drop_without_an_opening_leaves_the_notice_pending():
+    drop = AnswerVerdict(AnswerAction.DROP, "voicemail", MachineSubtype.VOICEMAIL)
+    engine, supervisor, _ = make_call([drop])
+    engine.set_answer_supervisor(supervisor, Mock(), 5)
+    await asyncio.wait_for(handle_answer(engine, supervisor), 1)
+    assert engine._gathered_context["opening_notice"] == "pending"
 
 
 @pytest.mark.asyncio

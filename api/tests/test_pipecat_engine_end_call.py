@@ -20,7 +20,7 @@ and CallbackUserMuteStrategy) matching the production run_pipeline.py configurat
 
 import asyncio
 from typing import Any, Dict, List
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from pipecat.frames.frames import Frame, LLMContextFrame

@@ -638,6 +638,10 @@ async def test_second_partial_word_interrupts_greeting_and_answers_finished_turn
                 c.user.user_turn_controller.user_turn_strategies is c.normal_strategies
             )
         )
+        if supervised:
+            await until(
+                lambda: c.engine._gathered_context.get("opening_notice") == "fallback"
+            )
         assert c.output.interruptions == (2 if supervised else 1)
         # Interrupting audio does not authorize inference from partial text.
         assert c.llm.get_current_step() == (1 if greeting_type == "llm" else 0)

@@ -16,10 +16,10 @@ const selectClass = "w-full rounded-md border bg-background p-2 text-sm";
 export function readAnswerSupervisorSettings(config: AnswerSupervisorSettings): AnswerSupervisorSettings {
     const { listening_window_ms, human_utterance_max_ms,
         machine_utterance_cap_ms, classify_budget_ms, screening_wait_ms,
-        max_screening_rearms, voicemail_action = "hangup", voicemail_message, screening_message } = config;
+        max_screening_rearms, voicemail_action = "hangup", voicemail_message, screening_message, opening_notice } = config;
     return { listening_window_ms, human_utterance_max_ms,
         machine_utterance_cap_ms, classify_budget_ms, screening_wait_ms,
-        max_screening_rearms, voicemail_action, voicemail_message, screening_message };
+        max_screening_rearms, voicemail_action, voicemail_message, screening_message, opening_notice };
 }
 
 export function isVoicemailMessageMissing(config: AnswerSupervisorSettings): boolean {

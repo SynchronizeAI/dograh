@@ -26,6 +26,7 @@ from api.services.integrations import (
     run_completion_handlers,
 )
 from api.services.pipecat.tracing_config import register_org_langfuse_credentials
+from api.services.workflow.answer_handling import opening_notice_unplayed
 from api.services.workflow.dto import (
     QANodeData,
     QARFNode,
@@ -226,6 +227,10 @@ async def run_integrations_post_workflow_run(_ctx, workflow_run_id: int):
 
         # Step 3: Extract integration nodes
         nodes = workflow_definition.get("nodes", [])
+        if opening_notice_unplayed(workflow_run.gathered_context):
+            # No transcript was kept: no QA or vendor handoff, webhooks still go out.
+            nodes = [n for n in nodes if n.get("type") == "webhook"]
+            workflow_definition = {**workflow_definition, "nodes": nodes}
         qa_nodes = [n for n in nodes if n.get("type") == "qa"]
         webhook_nodes = [n for n in nodes if n.get("type") == "webhook"]
         has_registered_integrations = has_completion_handlers(workflow_definition)

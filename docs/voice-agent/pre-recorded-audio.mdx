@@ -63,3 +63,13 @@ For any user question that falls outside your recordings, the agent automaticall
 - **Use pro cloning services** (when available) and provide more sample audio for a higher-quality voice clone.
 - **Keep recordings concise** — short, focused clips work best for specific conversation moments.
 - **Review call recordings** after testing to identify where the transition between pre-recorded and dynamic audio can be improved.
+
+## Opening notice fallback
+
+Set `workflow_configurations.voicemail_detection.opening_notice` to `{"recording_id": "<recording ID shown on the Recordings page>"}`. This setting is honored even when voicemail detection is disabled. When an opening fails or no first audio arrives within 5 seconds after the opening is ready to speak, Dograh plays this recording directly, without TTS or an LLM. The 5-second first-audio guard starts after agent start-up and any recorded-greeting fetch; a slow fetch delays the greeting but does not consume the guard. If the notice recording is unset, unavailable, or fails to play, the call ends immediately.
+
+This covers cascade calls under answer supervision. Speech-to-speech (realtime) calls are not covered.
+
+A call whose notice never played, including a voicemail or screening drop that ended before any opening, is withheld from Dograh-managed post-call artifacts: Dograh does not retain its own recording, transcript, logs snapshot, caller-captured context such as tool results and extracted variables, or supervisor transcripts, and it skips post-call QA/vendor integrations. Webhooks still have access to call metadata and the run's `initial_context`, including values supplied before the call such as caller number and campaign fields, so the receiving app can call back. `call_disposition` records why the call ended (`opening_notice_failed` when the notice could not be played). Configured call event exports still report diagnostic metadata such as run IDs, disposition, timing, node names and whether caller speech occurred, but never transcript text. A live tracing exporter configured on your deployment, such as Langfuse, can export spans during the call, before this discard at the end of the call.
+
+Third-party in-call recorders configured as workflow nodes are outside this discard. For example, a Noveum node with audio recording enabled streams audio to its own storage during the call. If your workflow requires the no-notice discard, do not enable in-call recording integrations.

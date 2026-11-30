@@ -134,3 +134,10 @@ def test_without_delayed_start_there_is_no_hidden_listening_window(node, enabled
 def test_legacy_detector_window_cannot_enable_delayed_start(enabled):
     config = resolve({"enabled": enabled, "listening_window_ms": 400}, start_node=None)
     assert config.listening_window_ms == 0
+
+
+def test_opening_notice_is_kept_when_detection_is_off():
+    config = resolve_answer_supervisor_config(
+        {"opening_notice": {"recording_pk": 7}}, is_realtime=False, start_node=None
+    )
+    assert not config.enabled and config.opening_notice.recording_pk == 7

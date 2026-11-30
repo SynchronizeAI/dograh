@@ -35,7 +35,7 @@ from pipecat.turns.user_stop import (
 )
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 
-from api.schemas.answer_supervisor import AnswerSupervisorConfig
+from api.schemas.answer_supervisor import AnswerMessage, AnswerSupervisorConfig
 from api.services.pipecat.agent_bridge import AgentBridgeProcessor
 from api.services.pipecat.answer_classification import MachineSubtype
 from api.services.pipecat.in_memory_buffers import InMemoryLogsBuffer
@@ -161,15 +161,21 @@ async def late_call(
     engine.active_agent.current_node = node
     engine.active_agent.is_child = True
     engine.set_transport_output(output)
-    engine.set_fetch_recording_audio(
-        recording_fetch
-        or AsyncMock(
-            return_value=SimpleNamespace(
-                audio=b"\x01\x00" * 1920, transcript=opening_text
-            )
+
+    async def fetch_recording(**kwargs):
+        transcript = (
+            "This call may be recorded."
+            if kwargs.get("recording_pk") == 7
+            else opening_text
         )
+        return SimpleNamespace(audio=b"\x01\x00" * 1920, transcript=transcript)
+
+    engine.set_fetch_recording_audio(
+        recording_fetch or AsyncMock(side_effect=fetch_recording)
     )
     engine.end_call_with_reason = AsyncMock()
+    if supervised:
+        config.setdefault("opening_notice", AnswerMessage(recording_pk=7))
     supervisor = AnswerSupervisor(
         AnswerSupervisorConfig(
             **{
@@ -447,7 +453,11 @@ async def test_speech_starting_during_recording_fetch_interrupts_at_two_words(
     fetching = asyncio.Event()
     fetched = asyncio.Event()
 
-    async def fetch(**_):
+    async def fetch(**kwargs):
+        if kwargs.get("recording_pk") == 7:
+            return SimpleNamespace(
+                audio=b"\x01\x00" * 1920, transcript="This call may be recorded."
+            )
         fetching.set()
         await fetched.wait()
         return SimpleNamespace(audio=b"\x01\x00" * 1920, transcript="Welcome.")
@@ -629,7 +639,11 @@ async def test_second_partial_word_interrupts_greeting_and_answers_finished_turn
                 c.user.user_turn_controller.user_turn_strategies is c.normal_strategies
             )
         )
-        assert c.output.interruptions == 1
+        if supervised:
+            await until(
+                lambda: c.engine._gathered_context.get("opening_notice") == "fallback"
+            )
+        assert c.output.interruptions == (2 if supervised else 1)
         # Interrupting audio does not authorize inference from partial text.
         assert c.llm.get_current_step() == (1 if greeting_type == "llm" else 0)
         await c.stop("Hello there, can you help?")
@@ -638,7 +652,7 @@ async def test_second_partial_word_interrupts_greeting_and_answers_finished_turn
             lambda: c.llm.get_current_step() == (2 if greeting_type == "llm" else 1)
         )
         assert await c.engine.drain_call_pipeline()
-        assert c.output.interruptions == 1
+        assert c.output.interruptions == (2 if supervised else 1)
         assert [
             m["content"] for m in c.generation_messages[-1] if m.get("role") == "user"
         ] == ["Hello there, can you help?"]
@@ -821,7 +835,7 @@ async def test_delayed_human_classification_answers_the_interruption_once(
         assert await c.engine.drain_call_pipeline()
         assert c.llm.get_current_step() == 1
         assert not c.supervisor.blocks_workflow
-        assert c.output.interruptions == 1
+        assert c.output.interruptions == 2
 
 
 @pytest.mark.asyncio
@@ -920,7 +934,7 @@ async def test_late_voicemail_interrupts_opening_then_applies_policy(
         await c.say("Please leave a message after the tone.")
         await asyncio.wait_for(c.action, 3)
         assert c.speech.outcome == PlaybackOutcome.INTERRUPTED
-        assert c.output.interruptions == 1
+        assert c.output.interruptions == 2
         c.engine.end_call_with_reason.assert_awaited_once_with(
             "voicemail_detected", abort_immediately=True
         )
@@ -956,7 +970,10 @@ async def test_opening_end_does_not_cut_off_active_speech_or_classifier(
 
     classifier = AsyncMock(side_effect=classify)
     async with late_call(
-        simple_workflow, classify=classifier, human_utterance_max_ms=1
+        simple_workflow,
+        classify=classifier,
+        human_utterance_max_ms=1,
+        hold_after_chunks=1,
     ) as c:
         await c.start()
         await c.partial("An ambiguous")
@@ -997,7 +1014,7 @@ async def test_late_screening_interrupts_greeting_then_hands_over_once(
         await until(lambda: c.supervisor._screening)
         assert c.speech.outcome == PlaybackOutcome.INTERRUPTED
         assert await c.engine.drain_call_pipeline()
-        assert c.output.interruptions == 1
+        assert c.output.interruptions == 2
         await c.say("Hello, this is Alex.")
         await asyncio.wait_for(c.action, 3)
         assert await c.engine.drain_call_pipeline()
@@ -1038,8 +1055,13 @@ async def test_human_during_screening_reply_is_retained_and_releases_workflow(
     ) as c:
         c.engine.set_fetch_recording_audio(
             AsyncMock(
-                return_value=SimpleNamespace(
-                    audio=b"\x01\x00" * 1920, transcript="Alex calling."
+                side_effect=lambda **kwargs: SimpleNamespace(
+                    audio=b"\x01\x00" * 1920,
+                    transcript=(
+                        "This call may be recorded."
+                        if kwargs.get("recording_pk") == 7
+                        else "Alex calling."
+                    ),
                 )
             )
         )
@@ -1048,6 +1070,12 @@ async def test_human_during_screening_reply_is_retained_and_releases_workflow(
         queue_speech = c.engine.queue_speech
 
         async def queue_screening(**kwargs):
+            is_screening = (
+                kwargs.get("recording_pk") == 10
+                or kwargs.get("text") == "Alex calling."
+            )
+            if not is_screening:
+                return await queue_speech(**kwargs)
             # Finish releasing the previous opening before holding this speech.
             # Otherwise the test's resume.set() can race with resume.clear()
             # and let a short recording finish before the simulated pickup.
@@ -1061,6 +1089,12 @@ async def test_human_during_screening_reply_is_retained_and_releases_workflow(
         c.engine.queue_speech = queue_screening
         await c.say("Tell me your name and reason for calling.")
         c.output.resume.set()
+        await until(
+            lambda: (
+                c.engine._gathered_context.get("opening_notice")
+                in {"played", "fallback"}
+            )
+        )
         screening_allowed.set()
         speech = await asyncio.wait_for(screening_queued, 3)
         await asyncio.wait_for(c.output.writing.wait(), 3)
@@ -1071,7 +1105,7 @@ async def test_human_during_screening_reply_is_retained_and_releases_workflow(
         assert not speech.done
 
         await c.start()
-        assert c.output.interruptions == 1
+        assert c.output.interruptions == 2
         await c.partial("Hello")
         assert c.user.user_turn_controller.has_active_user_turn
         if finishes_after_playback:
@@ -1091,7 +1125,7 @@ async def test_human_during_screening_reply_is_retained_and_releases_workflow(
             if finishes_after_playback
             else PlaybackOutcome.INTERRUPTED
         )
-        assert c.output.interruptions == (1 if finishes_after_playback else 2)
+        assert c.output.interruptions == (2 if finishes_after_playback else 3)
         assert not c.supervisor.blocks_workflow
         await until(lambda: c.llm.get_current_step() == 1)
         assert all(
@@ -1292,7 +1326,7 @@ async def test_greeting_after_screening_still_requires_two_words(
         await asyncio.wait_for(c.action, 3)
         assert await c.engine.drain_call_pipeline()
         assert c.user.user_turn_controller.user_turn_strategies is c.normal_strategies
-        assert c.output.interruptions == 2
+        assert c.output.interruptions == 3
 
 
 @pytest.mark.asyncio
@@ -1394,7 +1428,7 @@ async def test_two_word_final_also_interrupts_and_answers_once(
         await until(lambda: c.llm.get_current_step() == 1)
         assert await c.engine.drain_call_pipeline()
         assert c.speech.outcome is PlaybackOutcome.INTERRUPTED
-        assert c.output.interruptions == 1
+        assert c.output.interruptions == 2
         assert [
             m["content"] for m in c.generation_messages[-1] if m.get("role") == "user"
         ][-1] == "Wait please."
@@ -1449,7 +1483,7 @@ async def test_interrupted_greeting_waits_for_human_classification(simple_workfl
         await until(lambda: c.speech.done)
         await c.stop("Wait please.")
         await until(lambda: classifier.await_count == 1)
-        assert c.output.interruptions == 1
+        assert c.output.interruptions == 2
         assert c.llm.get_current_step() == 0
         result.set()
         await asyncio.wait_for(c.action, 3)
@@ -1463,7 +1497,8 @@ async def test_interrupted_greeting_waits_for_human_classification(simple_workfl
 async def test_failed_greeting_restores_normal_strategy_without_committing_context(
     simple_workflow, outcome
 ):
-    async with late_call(simple_workflow) as c:
+    notice = AnswerMessage(recording_pk=7)  # the call goes on only after a notice
+    async with late_call(simple_workflow, opening_notice=notice) as c:
         c.speech.finish(outcome)
         c.output.resume.set()
         await asyncio.wait_for(c.action, 3)
@@ -1601,7 +1636,7 @@ async def test_missing_final_does_not_answer_the_pre_greeting_hello(simple_workf
         await until(lambda: c.speech.done)
         await c.worker.queue_frame(ProposedUserStoppedSpeakingFrame())
         await asyncio.wait_for(c.action, 3)
-        assert c.output.interruptions == 1
+        assert c.output.interruptions == 2
         assert c.llm.get_current_step() == 0
         assert not c.supervisor.blocks_workflow
 
@@ -1613,7 +1648,10 @@ async def test_human_after_screening_answers_when_recorded_greeting_already_ran(
     interrupt_greeting,
 ):
     async with late_call(
-        simple_workflow, "audio", screening_message={"text": "Alex calling."}
+        simple_workflow,
+        "audio",
+        screening_message={"text": "Alex calling."},
+        hold_after_chunks=1 if interrupt_greeting else 0,
     ) as c:
         screening_queued = asyncio.get_running_loop().create_future()
         queue_speech = c.engine.queue_speech
@@ -1774,7 +1812,7 @@ async def test_greeting_uses_its_own_configured_word_threshold(
         await until(
             lambda: call.llm.get_current_step() == int(greeting_type == "llm") + 1
         )
-        assert call.output.interruptions == 1
+        assert call.output.interruptions == 2
 
 
 @pytest.mark.asyncio

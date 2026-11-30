@@ -65,6 +65,7 @@ export interface AnswerSupervisorSettings {
     voicemail_action?: 'hangup' | 'leave_message';
     voicemail_message?: AnswerMessage;
     screening_message?: AnswerMessage;
+    opening_notice?: AnswerMessage;  // Recording played when the opening is not heard; set via the API
 }
 
 export interface VoicemailDetectionConfiguration extends AnswerSupervisorSettings {

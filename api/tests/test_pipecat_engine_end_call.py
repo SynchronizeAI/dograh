@@ -20,7 +20,7 @@ and CallbackUserMuteStrategy) matching the production run_pipeline.py configurat
 
 import asyncio
 from typing import Any, Dict, List
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from pipecat.frames.frames import Frame, LLMContextFrame
@@ -955,6 +955,57 @@ class TestEndCallRaceConditions:
 
 class TestEndCallExtractionBehavior:
     """Test variable extraction behavior during end call."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("defer_final_extraction", [False, True])
+    async def test_user_hangup_before_opening_skips_extraction_but_keeps_disposition(
+        self, simple_workflow: WorkflowGraph, defer_final_extraction
+    ):
+        engine = PipecatEngine(
+            workflow=simple_workflow,
+            call_context_vars={},
+            workflow_run_id=1,
+            defer_final_extraction=defer_final_extraction,
+        )
+        engine.set_answer_supervisor(AsyncMock(), AsyncMock(), 5)
+        engine.record_context(
+            {
+                "customer_name": "Alice",
+                "extracted_variables": {"customer_name": "Alice"},
+            }
+        )
+        engine.call_worker = Mock()
+        engine.call_worker.queue_frame = AsyncMock()
+        engine.finish_tool_calls = AsyncMock()
+        engine.retire_agents = AsyncMock()
+        extraction = AsyncMock(return_value="classified")
+        engine._disposition_extraction_service = type(
+            "DispositionService", (), {"extract": extraction}
+        )()
+        engine.perform_final_variable_extraction = AsyncMock()
+
+        async def pending_extraction():
+            await asyncio.Event().wait()
+
+        pending = asyncio.create_task(pending_extraction())
+        engine._pending_extraction_tasks.add(pending)
+        engine._pending_extraction_requests[pending] = {"node_id": "start"}
+
+        await engine.end_call_with_reason(
+            EndTaskReason.USER_HANGUP.value, abort_immediately=True
+        )
+
+        assert engine._gathered_context["call_disposition"] == "user_hangup"
+        assert engine._gathered_context["mapped_call_disposition"] == "user_hangup"
+        assert "customer_name" not in engine._gathered_context
+        assert "extracted_variables" not in engine._gathered_context
+        assert engine._final_extraction_done is defer_final_extraction
+        engine.perform_final_variable_extraction.assert_not_awaited()
+        extraction.assert_not_awaited()
+        assert pending.cancelled()
+        if defer_final_extraction:
+            assert engine._final_extraction_snapshot["requests"] == []
+            assert engine._final_extraction_snapshot["disposition"]["options"] == []
 
     @pytest.mark.asyncio
     async def test_synchronous_extraction_in_end_call(

@@ -47,6 +47,29 @@ async def test_completion_job_writes_back_to_the_pbx(stub_completion_steps):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("notice_state", ["pending", "failed"])
+async def test_completion_job_skips_pbx_writeback_without_opening_notice(
+    monkeypatch, stub_completion_steps, notice_state
+):
+    monkeypatch.setattr(
+        workflow_completion.db_client,
+        "get_workflow_run_with_context",
+        AsyncMock(
+            return_value=(
+                SimpleNamespace(
+                    extra={}, gathered_context={"opening_notice": notice_state}
+                ),
+                7,
+            )
+        ),
+    )
+
+    await workflow_completion.process_workflow_completion(None, 11)
+
+    stub_completion_steps.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_write_back_still_runs_when_integrations_fail(
     monkeypatch, stub_completion_steps
 ):

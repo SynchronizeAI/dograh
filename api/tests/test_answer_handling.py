@@ -22,6 +22,7 @@ from api.services.pipecat.processors.answer_supervisor import (
     AnswerVerdict,
 )
 from api.services.pipecat.speech_playback import PlaybackOutcome
+from api.services.workflow import answer_handling
 from api.services.workflow.answer_handling import _speak_screening, handle_answer
 from api.services.workflow.pipecat_engine import NodeOpeningResult, PipecatEngine
 
@@ -30,7 +31,12 @@ def make_call(verdicts, **settings):
     engine = PipecatEngine(workflow=None, call_context_vars={}, workflow_run_id=1)
     engine.active_agent.workflow = SimpleNamespace(start_node_id="start")
     engine.call_worker = SimpleNamespace(queue_frame=AsyncMock())
-    engine.queue_node_opening = AsyncMock(return_value=NodeOpeningResult("greeting"))
+    speech = engine.speech_playback.create(greeting=True, timeout=30)
+    speech.has_output = True
+    speech.finish(PlaybackOutcome.PLAYED)
+    engine.queue_node_opening = AsyncMock(
+        return_value=NodeOpeningResult("greeting", speech)
+    )
     engine.drain_call_pipeline = AsyncMock(return_value=True)
     engine.end_call_with_reason = AsyncMock()
     engine.playback_wait = AsyncMock(return_value=True)
@@ -273,22 +279,194 @@ async def test_leave_message_policy_reports_missing_message_as_playback_failure(
     assert engine.end_call_with_reason.call_args.args[0] == "answer_message_failed"
 
 
+RELEASE = AnswerVerdict(AnswerAction.RELEASE, "human_turn", MachineSubtype.CONVERSATION)
+UNHEARD = [
+    "raises",
+    "none",
+    "failed",
+    "timed_out",
+    "skipped",
+    "closed",
+    "interrupted_without_output",
+]
+RECORDING = SimpleNamespace(audio=b"\0\0" * 160, transcript="AI")
+NOTICE = AnswerMessage(recording_pk=7)
+
+
+def notice_call(kind, *, recording=RECORDING, verdicts=(RELEASE,), **settings):
+    engine, supervisor, idle = make_call(list(verdicts), **settings)
+
+    def end(reason, **_):  # like the engine: the first reason is the disposition
+        engine._call_disposed = True
+        engine._gathered_context.setdefault("call_disposition", reason)
+
+    engine.end_call_with_reason = AsyncMock(side_effect=end)
+    engine._answer_user_aggregator = SimpleNamespace(broadcast_interruption=AsyncMock())
+    engine._fetch_recording_audio = AsyncMock(return_value=recording)
+    engine._transport_output = SimpleNamespace(queue_frame=AsyncMock())
+    if kind == "raises":
+        engine.queue_node_opening = AsyncMock(side_effect=RuntimeError("down"))
+    elif kind in ("none", "greeting_failed"):
+        engine.queue_node_opening = AsyncMock(return_value=NodeOpeningResult(kind))
+    else:
+        speech = engine.speech_playback.create(greeting=True, timeout=30)
+        if kind == "interrupted":
+            speech.has_output = True
+        if kind != "stalled":  # never audible, never finished
+            speech.finish(
+                PlaybackOutcome.INTERRUPTED
+                if kind == "interrupted_without_output"
+                else PlaybackOutcome(kind)
+            )
+        engine.queue_node_opening = AsyncMock(
+            return_value=NodeOpeningResult("greeting", speech)
+        )
+    return engine, supervisor, idle
+
+
+def assert_ended(engine, supervisor):
+    engine.end_call_with_reason.assert_awaited_once_with(
+        "opening_notice_failed", abort_immediately=True
+    )
+    supervisor.release.assert_not_called()
+    assert engine._gathered_context["opening_notice"] == "failed"
+
+
 @pytest.mark.asyncio
-async def test_opening_error_cannot_leave_gate_and_idle_detection_disabled():
-    engine, supervisor, idle = make_call(
-        [
-            AnswerVerdict(
-                AnswerAction.RELEASE, "human_turn", MachineSubtype.CONVERSATION
-            ),
-        ]
-    )
-    engine.queue_node_opening = AsyncMock(
-        side_effect=RuntimeError("recording unavailable")
-    )
+@pytest.mark.parametrize("kind", UNHEARD)
+async def test_unheard_opening_without_a_notice_recording_ends_the_call(kind):
+    engine, supervisor, _ = notice_call(kind)
     await asyncio.wait_for(handle_answer(engine, supervisor), 1)
+    assert_ended(engine, supervisor)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", UNHEARD)
+async def test_unheard_opening_plays_the_notice_recording_then_goes_on(kind):
+    engine, supervisor, _ = notice_call(kind, opening_notice=NOTICE)
+    await asyncio.wait_for(handle_answer(engine, supervisor), 1)
+    assert engine._transport_output.queue_frame.await_count > 0
+    engine.call_worker.queue_frame.assert_not_awaited()  # no TTS
+    engine.end_call_with_reason.assert_not_awaited()
     supervisor.release.assert_called_once()
-    idle.assert_called_once_with(waiting_for_user=True)
-    assert not engine.speech_playback.mutes_user
+    assert engine._gathered_context["opening_notice"] == "fallback"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("notice", [NOTICE, AnswerMessage(text="Recorded.")])
+async def test_unavailable_or_text_only_notice_ends_the_call(notice):
+    engine, supervisor, _ = notice_call("failed", recording=None, opening_notice=notice)
+    await asyncio.wait_for(handle_answer(engine, supervisor), 1)
+    assert_ended(engine, supervisor)
+    engine.call_worker.queue_frame.assert_not_awaited()  # text would use the failed TTS
+
+
+@pytest.mark.asyncio
+async def test_opening_that_is_never_audible_gives_way_to_the_notice(monkeypatch):
+    monkeypatch.setattr(answer_handling, "OPENING_FIRST_AUDIO_SECONDS", 0.05)
+    engine, supervisor, _ = notice_call("stalled", opening_notice=NOTICE)
+    await asyncio.wait_for(handle_answer(engine, supervisor), 1)
+    assert engine.speech_playback.greeting.outcome is PlaybackOutcome.TIMED_OUT
+    assert engine._transport_output.queue_frame.await_count > 0
+    engine.end_call_with_reason.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_provisional_opening_that_is_unheard_ends_the_call_unreleased():
+    start = AnswerVerdict(AnswerAction.START_OPENING, "silent_window")
+    engine, supervisor, _ = notice_call("failed", verdicts=(start, RELEASE))
+    engine.context = LLMContext()
+    await asyncio.wait_for(handle_answer(engine, supervisor), 1)
+    assert_ended(engine, supervisor)
+    supervisor.opening_finished.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_machine_verdict_queued_behind_an_unheard_opening_cannot_replace_the_disposition():
+    start = AnswerVerdict(AnswerAction.START_OPENING, "silent_window")
+    drop = AnswerVerdict(AnswerAction.DROP, "voicemail", MachineSubtype.VOICEMAIL)
+    engine, supervisor, _ = notice_call("failed", verdicts=(start, drop))
+    engine.context = LLMContext()
+    await asyncio.wait_for(handle_answer(engine, supervisor), 1)
+    assert_ended(engine, supervisor)
+    assert engine._gathered_context["call_disposition"] == "opening_notice_failed"
+
+
+@pytest.mark.asyncio
+async def test_slow_agent_start_is_not_counted_against_the_first_audio_deadline(
+    monkeypatch,
+):
+    monkeypatch.setattr(answer_handling, "OPENING_FIRST_AUDIO_SECONDS", 0.05)
+    engine, supervisor, _ = notice_call("played", opening_notice=NOTICE)
+    ready = engine.queue_node_opening.return_value
+
+    async def cold_start(**_):
+        await asyncio.sleep(0.15)  # longer than the deadline; the agent is starting
+        return ready
+
+    engine.queue_node_opening = AsyncMock(side_effect=cold_start)
+    await asyncio.wait_for(handle_answer(engine, supervisor), 1)
+    engine._fetch_recording_audio.assert_not_awaited()
+    engine.end_call_with_reason.assert_not_awaited()
+    assert engine._gathered_context["opening_notice"] == "played"
+
+
+@pytest.mark.asyncio
+async def test_missed_deadline_stops_the_late_opening_before_the_notice(monkeypatch):
+    monkeypatch.setattr(answer_handling, "OPENING_FIRST_AUDIO_SECONDS", 0.05)
+    engine, supervisor, _ = notice_call("stalled", opening_notice=NOTICE)
+    order = []
+    engine._answer_user_aggregator.broadcast_interruption.side_effect = lambda: (
+        order.append("interrupt")
+    )
+    engine._transport_output.queue_frame.side_effect = lambda _: order.append("notice")
+    await asyncio.wait_for(handle_answer(engine, supervisor), 1)
+    assert order[0] == "interrupt" and "notice" in order
+
+
+@pytest.mark.asyncio
+async def test_failed_drain_after_late_opening_ends_without_playing_notice(monkeypatch):
+    monkeypatch.setattr(answer_handling, "OPENING_FIRST_AUDIO_SECONDS", 0.05)
+    engine, supervisor, _ = notice_call("stalled", opening_notice=NOTICE)
+    engine.interrupt_screening_reply = AsyncMock(return_value=False)
+
+    await asyncio.wait_for(handle_answer(engine, supervisor), 1)
+
+    assert_ended(engine, supervisor)
+    engine.interrupt_screening_reply.assert_awaited_once()
+    engine._fetch_recording_audio.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_machine_drop_without_an_opening_leaves_the_notice_pending():
+    drop = AnswerVerdict(AnswerAction.DROP, "voicemail", MachineSubtype.VOICEMAIL)
+    engine, supervisor, _ = make_call([drop])
+    engine.set_answer_supervisor(supervisor, Mock(), 5)
+    await asyncio.wait_for(handle_answer(engine, supervisor), 1)
+    assert engine._gathered_context["opening_notice"] == "pending"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["played", "interrupted"])
+async def test_heard_opening_goes_on_without_the_notice_recording(kind):
+    engine, supervisor, _ = notice_call(kind, opening_notice=NOTICE)
+    await asyncio.wait_for(handle_answer(engine, supervisor), 1)
+    engine._fetch_recording_audio.assert_not_awaited()
+    engine.end_call_with_reason.assert_not_awaited()
+    supervisor.release.assert_called_once()
+    assert engine._gathered_context["opening_notice"] == "played"
+
+
+@pytest.mark.asyncio
+async def test_supervised_opening_does_not_accept_llm_fallback_for_failed_recording():
+    engine, supervisor, _ = notice_call("greeting_failed", opening_notice=NOTICE)
+    await asyncio.wait_for(handle_answer(engine, supervisor), 1)
+    assert (
+        engine.queue_node_opening.await_args.kwargs["fallback_on_greeting_failure"]
+        is False
+    )
+    assert engine._gathered_context["opening_notice"] == "fallback"
+    engine.call_worker.queue_frame.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -347,6 +525,7 @@ async def test_realtime_provisional_opening_answers_held_turn_after_interruption
         llm.queue_frame.side_effect = followup
         supervisor._speech_started()
         if interrupted:
+            speech.has_output = True
             await engine.speech_playback.before_output(None, InterruptionFrame())
             await asyncio.sleep(0)
             assert supervisor.blocks_workflow

@@ -22,7 +22,15 @@ ANSWER_TERMINAL_REASONS = (
     "screening_limit",
     "screening_message_missing",
     "answer_message_failed",
+    "opening_notice_failed",
 )
+
+OPENING_FIRST_AUDIO_SECONDS = 5  # then the playback's own deadline bounds it
+
+
+def opening_notice_unplayed(context: dict | None) -> bool:
+    """The AI/recording notice never played ("pending": the call ended first)."""
+    return (context or {}).get("opening_notice") in ("pending", "failed")
 
 
 async def _speak(
@@ -98,24 +106,68 @@ async def _speak_screening(engine: "PipecatEngine", supervisor) -> bool:
 async def _play_opening(
     engine, supervisor, *, provisional: bool, context=None
 ) -> SpeechPlayback | None:
-    result = None
+    """Play the opening (it carries the AI and recording notice); when it is not
+    heard, play the configured recording (no TTS); when that fails too, end the call."""
+    speech = None
+    heard = False
     try:
-        async with asyncio.timeout(45):
-            result = await engine.queue_node_opening(
-                node_id=engine.active_agent.workflow.start_node_id,
-                previous_node_id=None,
-                generate_if_no_greeting=True,
-                wait_for_playback=True,
-                mute_user=False,
-                opening_context=context,
+        # The deadline below starts after this request returns, once agent
+        # readiness and any recorded-greeting fetch have completed.
+        result = await engine.queue_node_opening(
+            node_id=engine.active_agent.workflow.start_node_id,
+            previous_node_id=None,
+            generate_if_no_greeting=True,
+            wait_for_playback=False,
+            mute_user=False,
+            opening_context=context,
+            fallback_on_greeting_failure=False,
+        )
+        if speech := result.playback:
+            async with asyncio.timeout(OPENING_FIRST_AUDIO_SECONDS):
+                await speech.first_output.wait()
+            await speech.wait()
+        heard = (
+            result.action in ("greeting", "llm")
+            and speech is not None
+            and (
+                speech.outcome is PlaybackOutcome.PLAYED
+                or (speech.outcome is PlaybackOutcome.INTERRUPTED and speech.has_output)
             )
+        )
     except TimeoutError:
-        logger.warning("Supervised opening timed out")
-    except Exception as error:
+        logger.warning("Supervised opening was not audible in time")
+    except Exception as error:  # noqa: BLE001
         logger.warning("Supervised opening failed ({})", type(error).__name__)
+    notice = "played"
+    if not heard:
+        notice = "failed"
+        fixed = supervisor.config.opening_notice.model_copy(update={"text": ""})
+        fallback_safe = True
+        try:
+            if speech:
+                speech.finish(PlaybackOutcome.TIMED_OUT)  # no-op once resolved
+                if not engine.is_call_disposed():
+                    # A late opening must not be heard after the notice.
+                    try:
+                        fallback_safe = await engine.interrupt_screening_reply()
+                    except Exception as error:  # noqa: BLE001
+                        logger.warning(
+                            "Could not stop late opening ({})", type(error).__name__
+                        )
+                        fallback_safe = False
+            if fallback_safe and await _speak(engine, fixed):
+                notice = "fallback"
+        except Exception as error:  # noqa: BLE001
+            logger.warning("Opening notice fallback failed ({})", type(error).__name__)
+    engine.record_context({"opening_notice": notice})
+    if notice == "failed":
+        await engine.end_call_with_reason(
+            "opening_notice_failed", abort_immediately=True
+        )
+        return None
     if provisional:
         supervisor.opening_finished()
-    return result.playback if result is not None else None
+    return speech if heard else None
 
 
 async def _handle_answer(engine: "PipecatEngine", supervisor) -> AnswerAction | None:
@@ -150,6 +202,8 @@ async def _handle_answer(engine: "PipecatEngine", supervisor) -> AnswerAction | 
             if opening is not None:
                 # Wait for completion or interruption before changing playback.
                 speech = await opening
+                if engine.is_call_disposed():
+                    return  # an unheard opening ended the call; keep its disposition
             if verdict.action == AnswerAction.RELEASE:
                 if opening is None:
                     speech = await _play_opening(engine, supervisor, provisional=False)

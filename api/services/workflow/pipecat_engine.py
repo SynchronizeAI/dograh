@@ -71,7 +71,11 @@ from loguru import logger
 
 from api.services.managed_model_services import MPS_CORRELATION_ID_CONTEXT_KEY
 from api.services.workflow import pipecat_engine_callbacks as engine_callbacks
-from api.services.workflow.answer_handling import ANSWER_TERMINAL_REASONS, handle_answer
+from api.services.workflow.answer_handling import (
+    ANSWER_TERMINAL_REASONS,
+    handle_answer,
+    opening_notice_unplayed,
+)
 from api.services.workflow.conversation_history import (
     build_conversation_history,
     normalize_conversation,
@@ -121,7 +125,7 @@ INITIAL_AGENT_STARTUP_TIMEOUT_SECONDS = 20.0
 class NodeOpeningResult:
     """The opening action and the playback owned by that invocation."""
 
-    action: Literal["none", "greeting", "llm"]
+    action: Literal["none", "greeting", "greeting_failed", "llm"]
     playback: SpeechPlayback | None = None
 
 
@@ -959,7 +963,7 @@ class PipecatEngine:
             task.cancel()
         if pending:
             await asyncio.gather(*(task for task, _ in pending), return_exceptions=True)
-        skipped = call_status in (
+        skipped = opening_notice_unplayed(self._gathered_context) or call_status in (
             EndTaskReason.PIPELINE_ERROR.value,
             EndTaskReason.VOICEMAIL_DETECTED.value,
             *ANSWER_TERMINAL_REASONS,
@@ -1091,11 +1095,7 @@ class PipecatEngine:
             format_prompt=lambda text: text,
             has_recordings=self._has_recordings,
         )
-        prefix = (
-            ""
-            if prompt.recording_enabled
-            else cacheable_prefix(raw_prompt.text)
-        )
+        prefix = "" if prompt.recording_enabled else cacheable_prefix(raw_prompt.text)
         set_prompt_cache_prefix(agent.llm, prefix)
         if agent.recording_router is not None:
             agent.recording_router.set_enabled(prompt.recording_enabled)
@@ -1210,6 +1210,8 @@ class PipecatEngine:
 
     def set_answer_supervisor(self, supervisor, user_aggregator, idle_timeout: float):
         self.answer_supervisor = supervisor
+        # Until the opening notice plays, the call keeps no recording or transcript.
+        self.record_context({"opening_notice": "pending"})
         self.greeting.on_background_turn = supervisor.observe_background_turn
         self._answer_user_aggregator = user_aggregator
         self.call_monitor.bind_user(user_aggregator, idle_timeout=idle_timeout)
@@ -1277,6 +1279,7 @@ class PipecatEngine:
         wait_for_playback: bool = False,
         mute_user: bool = False,
         opening_context: LLMContext | None = None,
+        fallback_on_greeting_failure: bool = True,
     ) -> NodeOpeningResult:
         """Queue the opening behavior for a node.
 
@@ -1300,10 +1303,13 @@ class PipecatEngine:
             wait_for_playback: Await the opening's own output completion.
             mute_user: Hold a mute for the lifetime of the opening.
             opening_context: Isolated context for a provisional generated opening.
+            fallback_on_greeting_failure: Continue to LLM generation if a configured
+                recording greeting cannot be played.
 
         Returns:
-            The action ("greeting", "llm", or "none") and its playback handle,
-            if tracked. The handle retains the outcome after playback finishes.
+            The action ("greeting", "greeting_failed", "llm", or "none") and its
+            playback handle, if tracked. The handle retains the outcome after playback
+            finishes.
         """
         agent = self._active_agent
         if origin_visit_id is not None and origin_visit_id != agent.visit_id:
@@ -1351,10 +1357,18 @@ class PipecatEngine:
                             await speech.wait()
                         await self._open_realtime_after_recorded_greeting(speech.text)
                         return NodeOpeningResult("greeting", speech)
+                    if not fallback_on_greeting_failure:
+                        return NodeOpeningResult("greeting_failed")
                     logger.warning(
                         f"Failed to fetch audio greeting {greeting_value}, "
                         "falling back to LLM generation"
                     )
+                elif (
+                    greeting_type in {"audio", "audio_recording_id"}
+                    and greeting_value
+                    and not fallback_on_greeting_failure
+                ):
+                    return NodeOpeningResult("greeting_failed")
                 elif greeting_value and agent.worker is not None:
                     logger.info("Playing text greeting via TTS")
                     # Completed greeting playback is retained in context so
@@ -1658,6 +1672,20 @@ class PipecatEngine:
 
         await self.finish_tool_calls()
 
+        notice_unplayed = opening_notice_unplayed(self._gathered_context)
+        if notice_unplayed:
+            pending_extractions = list(self._pending_extraction_tasks)
+            for extraction in pending_extractions:
+                extraction.cancel()
+            if pending_extractions:
+                await asyncio.gather(*pending_extractions, return_exceptions=True)
+            self._pending_extraction_requests.clear()
+            extracted_variables = self._gathered_context.pop("extracted_variables", {})
+            if isinstance(extracted_variables, dict):
+                for name in extracted_variables:
+                    if name not in ENGINE_OWNED_CONTEXT_KEYS:
+                        self._gathered_context.pop(name, None)
+
         # The call status is the observed termination mechanism. It is never
         # generated by an LLM.
         self._gathered_context[CALL_STATUS_CONTEXT_KEY] = call_status
@@ -1693,7 +1721,7 @@ class PipecatEngine:
             await self._defer_terminal_extraction(
                 call_status, should_extract_disposition
             )
-        elif call_status not in (
+        elif not notice_unplayed and call_status not in (
             EndTaskReason.PIPELINE_ERROR.value,
             EndTaskReason.VOICEMAIL_DETECTED.value,
             *ANSWER_TERMINAL_REASONS,
@@ -1969,7 +1997,8 @@ class PipecatEngine:
         )
 
     async def interrupt_screening_reply(self) -> bool:
-        """Stop screening playback before greeting the human who picked up."""
+        """Stop queued playback and pending generation: a screening reply before
+        greeting the human who picked up, or an opening that missed its deadline."""
         await self._answer_user_aggregator.broadcast_interruption()
         return await self.drain_call_pipeline()
 

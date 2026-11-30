@@ -111,8 +111,8 @@ async def _play_opening(
     speech = None
     heard = False
     try:
-        # Waiting for the agent to be ready happens inside the request, so a cold
-        # start is not counted: the first-audio deadline runs from the request.
+        # The deadline below starts after this request returns, once agent
+        # readiness and any recorded-greeting fetch have completed.
         result = await engine.queue_node_opening(
             node_id=engine.active_agent.workflow.start_node_id,
             previous_node_id=None,

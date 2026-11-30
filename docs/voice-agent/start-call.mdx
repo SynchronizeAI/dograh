@@ -70,7 +70,7 @@ If a variable referenced in Greeting Text or Prompt is missing from the API requ
 
 **Allow Interruption**
 
-When on, the caller can interrupt the greeting mid-utterance. Off by default on Start Call. When off, the greeting plays in full. In cascade (non-realtime) pipelines, speech transcribed during it is answered after playback when a transcript frame reaches the configured minimum word count, unless it mostly echoes the greeting. Shorter speech and greeting echoes stay in the background. Realtime openings are unchanged.
+When on, the caller can interrupt the greeting mid-utterance. On by default on Start Call. When off, the greeting plays in full. In cascade (non-realtime) pipelines, speech transcribed during it is answered after playback when a transcript frame reaches the configured minimum word count, unless it mostly echoes the greeting. Shorter speech and greeting echoes stay in the background. Realtime openings are unchanged.
 
 For cascade greetings, the default minimum is two words per transcript frame. The threshold is configurable with **Minimum Words to Interrupt**; realtime openings do not use it.
 

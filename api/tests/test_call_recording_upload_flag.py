@@ -272,6 +272,7 @@ async def test_call_keeps_recording_and_transcript_only_if_opening_notice_played
             "opening_notice": notice,
             "answer_supervisor": [{"transcript": "hello?"}],
             "tool_results": [{"arguments": {"account": "captured"}}],
+            "trace_url": "https://trace.example/run",
         },
     )
     [saved] = [
@@ -283,4 +284,5 @@ async def test_call_keeps_recording_and_transcript_only_if_opening_notice_played
     assert bool(uploads["mixed_audio_wav"] and uploads["transcript_text"]) is kept
     assert ("answer_supervisor" in context) is kept
     assert ("tool_results" in context) is kept
+    assert ("trace_url" in context) is kept
     assert bool(saved["logs"]) is kept

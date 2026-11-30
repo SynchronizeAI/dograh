@@ -131,15 +131,12 @@ async def _play_opening(
             and speech is not None
             and (
                 speech.outcome is PlaybackOutcome.PLAYED
-                or (
-                    speech.outcome is PlaybackOutcome.INTERRUPTED
-                    and speech.has_output
-                )
+                or (speech.outcome is PlaybackOutcome.INTERRUPTED and speech.has_output)
             )
         )
     except TimeoutError:
         logger.warning("Supervised opening was not audible in time")
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001
         logger.warning("Supervised opening failed ({})", type(error).__name__)
     notice = "played"
     if not heard:
@@ -153,14 +150,14 @@ async def _play_opening(
                     # A late opening must not be heard after the notice.
                     try:
                         fallback_safe = await engine.interrupt_screening_reply()
-                    except Exception as error:
+                    except Exception as error:  # noqa: BLE001
                         logger.warning(
                             "Could not stop late opening ({})", type(error).__name__
                         )
                         fallback_safe = False
             if fallback_safe and await _speak(engine, fixed):
                 notice = "fallback"
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001
             logger.warning("Opening notice fallback failed ({})", type(error).__name__)
     engine.record_context({"opening_notice": notice})
     if notice == "failed":

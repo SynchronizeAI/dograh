@@ -161,6 +161,7 @@ async def late_call(
     engine.active_agent.current_node = node
     engine.active_agent.is_child = True
     engine.set_transport_output(output)
+
     async def fetch_recording(**kwargs):
         transcript = (
             "This call may be recorded."
@@ -1089,8 +1090,10 @@ async def test_human_during_screening_reply_is_retained_and_releases_workflow(
         await c.say("Tell me your name and reason for calling.")
         c.output.resume.set()
         await until(
-            lambda: c.engine._gathered_context.get("opening_notice")
-            in {"played", "fallback"}
+            lambda: (
+                c.engine._gathered_context.get("opening_notice")
+                in {"played", "fallback"}
+            )
         )
         screening_allowed.set()
         speech = await asyncio.wait_for(screening_queued, 3)

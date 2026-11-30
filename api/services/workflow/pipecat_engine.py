@@ -1095,11 +1095,7 @@ class PipecatEngine:
             format_prompt=lambda text: text,
             has_recordings=self._has_recordings,
         )
-        prefix = (
-            ""
-            if prompt.recording_enabled
-            else cacheable_prefix(raw_prompt.text)
-        )
+        prefix = "" if prompt.recording_enabled else cacheable_prefix(raw_prompt.text)
         set_prompt_cache_prefix(agent.llm, prefix)
         if agent.recording_router is not None:
             agent.recording_router.set_enabled(prompt.recording_enabled)
@@ -1684,9 +1680,7 @@ class PipecatEngine:
             if pending_extractions:
                 await asyncio.gather(*pending_extractions, return_exceptions=True)
             self._pending_extraction_requests.clear()
-            extracted_variables = self._gathered_context.pop(
-                "extracted_variables", {}
-            )
+            extracted_variables = self._gathered_context.pop("extracted_variables", {})
             if isinstance(extracted_variables, dict):
                 for name in extracted_variables:
                     if name not in ENGINE_OWNED_CONTEXT_KEYS:

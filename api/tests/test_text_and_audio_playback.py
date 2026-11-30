@@ -447,9 +447,9 @@ class TestStartGreeting:
         llm = Mock()
         llm.queue_frame = AsyncMock()
         if recording_source == "workflow":
-            audio_workflow.nodes[audio_workflow.start_node_id].greeting_recording_id = (
-                "17"
-            )
+            audio_workflow.nodes[
+                audio_workflow.start_node_id
+            ].greeting_recording_id = "17"
             context_vars = {}
             expected_fetch = {"recording_pk": 17}
         else:
@@ -469,9 +469,7 @@ class TestStartGreeting:
         )
         engine.set_transport_output(Mock(queue_frame=AsyncMock()))
         if fetcher_available:
-            engine.set_fetch_recording_audio(
-                AsyncMock(side_effect=OSError("missing"))
-            )
+            engine.set_fetch_recording_audio(AsyncMock(side_effect=OSError("missing")))
 
         result = await engine.queue_node_opening(
             node_id=audio_workflow.start_node_id,

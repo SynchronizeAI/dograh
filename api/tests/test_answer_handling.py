@@ -461,9 +461,10 @@ async def test_heard_opening_goes_on_without_the_notice_recording(kind):
 async def test_supervised_opening_does_not_accept_llm_fallback_for_failed_recording():
     engine, supervisor, _ = notice_call("greeting_failed", opening_notice=NOTICE)
     await asyncio.wait_for(handle_answer(engine, supervisor), 1)
-    assert engine.queue_node_opening.await_args.kwargs[
-        "fallback_on_greeting_failure"
-    ] is False
+    assert (
+        engine.queue_node_opening.await_args.kwargs["fallback_on_greeting_failure"]
+        is False
+    )
     assert engine._gathered_context["opening_notice"] == "fallback"
     engine.call_worker.queue_frame.assert_not_awaited()
 

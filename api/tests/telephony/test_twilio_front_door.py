@@ -46,3 +46,10 @@ async def test_any_other_voice_url_is_written(monkeypatch, door):
         monkeypatch.delenv("TWILIO_FRONT_DOOR_URL", raising=False)
     session = await _sync("https://gate.example.com/credits")
     assert session.requests[1][1]["data"] == {"VoiceUrl": DOGRAH, "VoiceMethod": "POST"}
+
+
+@pytest.mark.asyncio
+async def test_a_detach_also_clears_the_voice_fallback(monkeypatch):
+    monkeypatch.delenv("TWILIO_FRONT_DOOR_URL", raising=False)
+    session = await _sync(DOGRAH, None)
+    assert session.requests[1][1]["data"] == {"VoiceUrl": "", "VoiceFallbackUrl": ""}

@@ -477,9 +477,11 @@ class TwilioProvider(TelephonyProvider):
                 "VoiceMethod": "POST",
             }
         else:
-            # Clearing — Twilio treats empty string as "unset".
+            # Clearing — Twilio treats empty string as "unset". Sync fork: Twilio
+            # refuses an empty VoiceUrl while VoiceFallbackUrl is set (error 21405).
             data = {
                 "VoiceUrl": "",
+                "VoiceFallbackUrl": "",
             }
 
         try:

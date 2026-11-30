@@ -26,6 +26,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
 from pipecat.tests.mock_transport import MockTransport
 from pipecat.transports.base_transport import TransportParams
 
+from api.services.workflow.dto import ExtractionVariableDTO, VariableType
 from api.services.workflow.pipecat_engine import PipecatEngine
 from api.services.workflow.pipecat_engine_variable_extractor import (
     VariableExtractionManager,
@@ -238,6 +239,35 @@ async def test_transfer_flush_is_repeatable_without_consuming_final_extraction()
     assert first_result is second_result is None
     assert engine._await_pending_extractions.await_count == 3
     assert engine._perform_variable_extraction_if_needed.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_variable_extraction_cannot_overwrite_opening_notice(
+    simple_workflow: WorkflowGraph,
+):
+    engine = PipecatEngine(
+        context=LLMContext(),
+        workflow=simple_workflow,
+        call_context_vars={},
+        workflow_run_id=1,
+    )
+    node = simple_workflow.nodes[simple_workflow.start_node_id]
+    node.extraction_variables = [
+        ExtractionVariableDTO(name="opening_notice", type=VariableType.string)
+    ]
+    engine.record_context({"opening_notice": "pending"})
+    extraction = AsyncMock(return_value={"opening_notice": "extracted"})
+    engine._variable_extraction_manager = SimpleNamespace(
+        _perform_extraction=extraction
+    )
+
+    result = await engine._perform_variable_extraction_if_needed(
+        node, run_in_background=False
+    )
+
+    assert result is None
+    extraction.assert_not_awaited()
+    assert (await engine.get_gathered_context())["opening_notice"] == "pending"
 
 
 @pytest.mark.asyncio

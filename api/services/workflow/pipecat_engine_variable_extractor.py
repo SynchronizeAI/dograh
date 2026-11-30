@@ -24,6 +24,7 @@ ENGINE_OWNED_CONTEXT_KEYS = frozenset(
         "call_status",
         "call_tags",
         "answer_supervisor",
+        "opening_notice",
         "tool_results",
         "llm_fallback_metrics",
         "tts_fallback_metrics",

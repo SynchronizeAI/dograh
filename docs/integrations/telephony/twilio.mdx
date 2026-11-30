@@ -43,7 +43,7 @@ Before setting up Twilio integration, you'll need:
 
 ## Inbound Calling Setup
 
-Inbound routing is driven by the phone number itself — there is a **single webhook URL** for the entire org, and Dograh resolves which agent to run from the called number's assigned inbound workflow. **When you save an inbound workflow on a phone number, Dograh automatically pushes the webhook URL to that number's `VoiceUrl` in your Twilio account** (provided the credentials are correct and the number belongs to that account).
+Inbound routing is driven by the phone number itself — there is a **single webhook URL** for the entire org, and Dograh resolves which agent to run from the called number's assigned inbound workflow. **When you save an inbound workflow on a phone number, Dograh automatically pushes the webhook URL to that number's `VoiceUrl` in your Twilio account** (provided the credentials are correct and the number belongs to that account). Deleting the phone number from Dograh clears both its `VoiceUrl` and its `VoiceFallbackUrl`, because Twilio refuses an empty `VoiceUrl` while a fallback URL is set.
 
 ### Step 1: Assign an Inbound Workflow to the Phone Number
 

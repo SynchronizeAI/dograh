@@ -151,6 +151,8 @@ from pipecat.services.xai.tts import XAITTSService, XAIWebsocketTTSSettings
 from pipecat.transcriptions.language import Language
 from pipecat.utils.types import NOT_GIVEN, NotGiven
 
+from .anthropic_spoken_tool_calls import AnthropicSpokenToolCallMixin
+
 if TYPE_CHECKING:
     from api.schemas.ai_model_configuration import EffectiveAIModelConfiguration
     from api.services.pipecat.audio_config import AudioConfig
@@ -381,7 +383,7 @@ def stt_uses_eager_end_of_turn(user_config) -> bool:
     )
 
 
-class DograhAnthropicLLMService(AnthropicLLMService):
+class DograhAnthropicLLMService(AnthropicSpokenToolCallMixin, AnthropicLLMService):
     """Anthropic reports input tokens net of the prompt cache. Dograh's usage
     consumers read cached tokens as part of prompt_tokens, as OpenAI and Gemini
     report them, so the cached tokens are added back."""
@@ -1627,6 +1629,10 @@ def _migrate_deprecated_google_model(model: str) -> str:
     return model
 
 
+def _sequential_llm_kwargs(enable_direct_mode: bool) -> dict[str, Any]:
+    return {"enable_direct_mode": enable_direct_mode, "run_in_parallel": False}
+
+
 @_report_service_factory_failures(ErrorSource.LLM, provider_argument=0)
 def create_llm_service_from_provider(
     provider: str,
@@ -1708,7 +1714,7 @@ def create_llm_service_from_provider(
         )
         if "gpt-5" in model:
             return OpenAILLMService(
-                enable_direct_mode=enable_direct_mode,
+                **_sequential_llm_kwargs(enable_direct_mode),
                 api_key=api_key,
                 settings=OpenAILLMSettings(
                     model=model,
@@ -1723,20 +1729,20 @@ def create_llm_service_from_provider(
         extra = {"reasoning_effort": reasoning_effort} if reasoning_effort else {}
         extra.update(store)
         return OpenAILLMService(
-            enable_direct_mode=enable_direct_mode,
+            **_sequential_llm_kwargs(enable_direct_mode),
             api_key=api_key,
             settings=OpenAILLMSettings(model=model, extra=extra, **sampling_settings),
             **kwargs,
         )
     elif provider == ServiceProviders.GROQ.value:
         return GroqLLMService(
-            enable_direct_mode=enable_direct_mode,
+            **_sequential_llm_kwargs(enable_direct_mode),
             api_key=api_key,
             settings=GroqLLMSettings(model=model, **sampling_settings),
         )
     elif provider == ServiceProviders.HOPPER.value:
         return OpenAILLMService(
-            enable_direct_mode=enable_direct_mode,
+            **_sequential_llm_kwargs(enable_direct_mode),
             api_key=api_key,
             base_url=HOPPER_API_BASE_URL,
             settings=OpenAILLMSettings(model=model, **sampling_settings),
@@ -1752,7 +1758,7 @@ def create_llm_service_from_provider(
             # OpenAI client does not know, so they travel in extra_body.
             extra["extra_body"] = {"provider": {"order": provider_order}}
         return OpenRouterLLMService(
-            enable_direct_mode=enable_direct_mode,
+            **_sequential_llm_kwargs(enable_direct_mode),
             api_key=api_key,
             settings=OpenRouterLLMSettings(
                 model=model, extra=extra, **sampling_settings
@@ -1783,7 +1789,7 @@ def create_llm_service_from_provider(
         # The provider selects a matching service and settings class together.
         service_options: dict[str, Any] = {
             **connection,
-            "enable_direct_mode": enable_direct_mode,
+            **_sequential_llm_kwargs(enable_direct_mode),
             "settings": settings_class(
                 model=model,
                 temperature=temperature if temperature is not None else NOT_GIVEN,
@@ -1805,7 +1811,7 @@ def create_llm_service_from_provider(
         if endpoint:
             _validate_runtime_service_url(endpoint, "endpoint")
         return AzureLLMService(
-            enable_direct_mode=enable_direct_mode,
+            **_sequential_llm_kwargs(enable_direct_mode),
             api_key=api_key,
             endpoint=endpoint,
             settings=AzureLLMSettings(model=model, **sampling_settings),
@@ -1813,7 +1819,7 @@ def create_llm_service_from_provider(
     elif provider == ServiceProviders.DOGRAH.value:
         return DograhLLMService(
             base_url=f"{MPS_API_URL}/api/v1/llm",
-            enable_direct_mode=enable_direct_mode,
+            **_sequential_llm_kwargs(enable_direct_mode),
             api_key=api_key,
             correlation_id=correlation_id,
             usage_context=usage_context,
@@ -1823,7 +1829,7 @@ def create_llm_service_from_provider(
         # Pipecat sends each Claude model's lowest thinking setting when none is
         # configured (disabled on Haiku 5.5); caching marks the system prompt.
         return DograhAnthropicLLMService(
-            enable_direct_mode=enable_direct_mode,
+            **_sequential_llm_kwargs(enable_direct_mode),
             api_key=api_key,
             settings=AnthropicLLMSettings(
                 model=model, enable_prompt_caching=True, **sampling_settings
@@ -1831,7 +1837,7 @@ def create_llm_service_from_provider(
         )
     elif provider == ServiceProviders.AWS_BEDROCK.value:
         return AWSBedrockLLMService(
-            enable_direct_mode=enable_direct_mode,
+            **_sequential_llm_kwargs(enable_direct_mode),
             aws_access_key=aws_access_key,
             aws_secret_key=aws_secret_key,
             aws_region=aws_region,
@@ -1842,7 +1848,7 @@ def create_llm_service_from_provider(
         _validate_runtime_service_url(base_url, "base_url")
         return SpeachesLLMService(
             base_url=base_url,
-            enable_direct_mode=enable_direct_mode,
+            **_sequential_llm_kwargs(enable_direct_mode),
             api_key=api_key or "none",
             settings=SpeachesLLMSettings(model=model, **sampling_settings),
         )
@@ -1850,7 +1856,7 @@ def create_llm_service_from_provider(
         base_url = base_url or "https://router.huggingface.co/v1"
         _validate_runtime_service_url(base_url, "base_url")
         return HuggingFaceLLMService(
-            enable_direct_mode=enable_direct_mode,
+            **_sequential_llm_kwargs(enable_direct_mode),
             api_key=api_key,
             base_url=base_url,
             bill_to=bill_to,
@@ -1860,7 +1866,7 @@ def create_llm_service_from_provider(
         base_url = base_url or "https://api.minimax.io/v1"
         _validate_runtime_service_url(base_url, "base_url")
         return MiniMaxLLMService(
-            enable_direct_mode=enable_direct_mode,
+            **_sequential_llm_kwargs(enable_direct_mode),
             api_key=api_key,
             base_url=base_url,
             settings=MiniMaxLLMService.Settings(
@@ -1872,7 +1878,7 @@ def create_llm_service_from_provider(
         base_url = base_url or "https://api.sarvam.ai/v1"
         _validate_runtime_service_url(base_url, "base_url")
         return SarvamLLMService(
-            enable_direct_mode=enable_direct_mode,
+            **_sequential_llm_kwargs(enable_direct_mode),
             api_key=api_key,
             base_url=base_url,
             settings=SarvamLLMSettings(

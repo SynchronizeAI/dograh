@@ -119,6 +119,7 @@ def instrument(service=None):
             await service._run_function_call(item)
 
     service._run_parallel_function_calls = inline
+    service._run_sequential_function_calls = inline
     return service, frames, calls
 
 

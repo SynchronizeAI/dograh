@@ -15,6 +15,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from typing import Any
+from xml.etree import ElementTree as ET
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
@@ -93,7 +94,9 @@ def _envelope_text(obj: dict) -> str | None:
 
 
 _REASONING_NAMES = ("think", "thinking", "thought")
+_TOOL_TAG_NAMES = ("function_calls", "invoke", "parameter")
 _REASONING_TAG = re.compile(r"<(/?)(think|thinking|thought)(?=[\s>/]|$)", re.IGNORECASE)
+_XML_TAG = re.compile(r"<(/?)(function_calls|invoke|parameter)\b[^>]*(?:>|$)")
 
 
 def _may_open_guarded_tag(lowered: str) -> bool:
@@ -106,13 +109,13 @@ def _may_open_guarded_tag(lowered: str) -> bool:
     if any(prefix.startswith(lowered) for prefix in ("<call:", "<|")):
         return True
     name = lowered[2:] if lowered.startswith("</") else lowered[1:]
-    return any(candidate.startswith(name) for candidate in _REASONING_NAMES)
+    return any(x.startswith(name) for x in _REASONING_NAMES + _TOOL_TAG_NAMES)
 
 
 # Underscored names are never words; trailing segments such as ":null" or
 # "_0.25" belong to the same token.
 _IDENTIFIER = re.compile(
-    r"[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]*(?:[.:-][A-Za-z0-9_]+)*[.:]?"
+    r"[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]*(?:[.:-][A-Za-z0-9_]+)*[.]?(?:로|를|을|가|이|는)?"
 )
 _HEADING = re.compile(r"#{1,6}[ \t]")
 _RULE = re.compile(r"(?:-{3,}|_{3,}|\*{3,})[ \t]*(?:\n|$)")
@@ -268,6 +271,32 @@ class SpokenToolCallGuard:
                 return True
         return False
 
+    def _xml_calls(self, text: str) -> None:
+        try:
+            root = ET.fromstring(text)
+        except (ET.ParseError, RecursionError):
+            return
+        calls = []
+        for node in list(root) if root.tag == "function_calls" else [root]:
+            name = node.get("name")
+            if node.tag != "invoke" or not name:
+                return
+            props, args = self._schemas.get(name, {}).get("properties", {}), {}
+            for param in node:
+                key = param.get("name")
+                if param.tag != "parameter" or not key or key in args or len(param):
+                    return
+                value = (param.text or "").strip()
+                if props.get(key, {}).get("type") != "string":
+                    try:
+                        value = _json(value)
+                    except (ValueError, RecursionError):
+                        pass
+                args[key] = value
+            calls.append((name, args))
+        for name, args in calls:
+            self._record(name, args)
+
     def _structured(self, raw: str) -> bool:
         """Recognize a complete wrapper; return whether it should be suppressed."""
         if len(raw) > self.MAX_PENDING_CHARS:
@@ -275,6 +304,11 @@ class SpokenToolCallGuard:
             logger.info("Spoken tool fragment suppressed: recovery=buffer_limit")
             return True
         text = raw.strip().lstrip("\ufeff")
+        if _XML_TAG.match(text.lower()):
+            self._tool_fragment = True
+            self._suppressed("xml_tool")
+            self._xml_calls(text)
+            return True
         quoted = text.startswith("`") and not text.startswith("```")
         if text.startswith("```"):
             text = re.sub(r"^```(?:json)?\s*", "", text).removesuffix("```").strip()
@@ -510,6 +544,16 @@ class SpokenToolCallGuard:
             elif text.startswith("<"):
                 if not final and _may_open_guarded_tag(text.lower()):
                     break
+                xml = _XML_TAG.match(text.lower())
+                if xml:
+                    if xml[1]:
+                        self._suppressed("xml_tool")
+                        self._buffer = text[xml.end() :]
+                        continue
+                    close = text.lower().find(f"</{xml[2]}>", xml.end())
+                    if close < 0 and not final:
+                        break
+                    end = close + len(xml[2]) + 3 if close >= 0 else len(text)
                 if text.startswith("<|"):
                     close = text.find("|>", 2)
                     if close < 0 and not final and len(text) < 66:
@@ -533,12 +577,12 @@ class SpokenToolCallGuard:
                             self._suppressed_tag_close = "</" + tag[2].lower()
                         self._buffer = text[close + 1 :]
                         continue
-                if not text.startswith("<call:"):
+                if not text.startswith("<call:") and not xml:
                     emit("<")
                     self._buffer = text[1:]
                     continue
                 close = text.find(">")
-                if close >= 0 and text[close - 1] != "/":
+                if not xml and close >= 0 and text[close - 1] != "/":
                     # A paired call envelope is control data, including any
                     # apparent tool calls inside its body.
                     self._suppressed("paired_call")
@@ -548,7 +592,8 @@ class SpokenToolCallGuard:
                     self._suppressed_tag_close = "</" + text[1:close].split()[0].lower()
                     self._buffer = text[close + 1 :]
                     continue
-                end = close + 1 if close >= 0 else None
+                if not xml:
+                    end = close + 1 if close >= 0 else None
             elif text.startswith("*("):
                 close = text.find(")*")
                 end = close + 2 if close >= 0 else None
@@ -614,16 +659,17 @@ class SpokenToolCallGuard:
                     self._buffer = suffix
                     continue
 
-            if self._spoken_output and self._at_boundary:
-                identifier = _IDENTIFIER.match(text)
-                if identifier and not identifier[0].endswith(":"):
-                    after = text[identifier.end() : identifier.end() + 1]
-                    if not after and not final:
-                        break
-                    if not after or after.isspace() or after in ",;!?)]*`":
-                        self._suppressed("identifier")
-                        self._buffer = text[identifier.end() :]
-                        continue
+            identifier = _IDENTIFIER.match(text) if self._spoken_output else None
+            if identifier and (
+                self._at_boundary or identifier[0][-1] in "로를을가이는"
+            ):
+                after = text[identifier.end() : identifier.end() + 1]
+                if not after and not final:
+                    break
+                if not after or after.isspace() or after in ",;!?)]*`":
+                    self._suppressed("identifier")
+                    self._buffer = text[identifier.end() :]
+                    continue
 
             # Retain the current lexical token, including a possible junk prefix.
             boundary = re.search(r"[\s{}<>`!?;,.]", text)

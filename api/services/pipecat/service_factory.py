@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import re
@@ -46,6 +47,7 @@ from api.services.pipecat.murf_tts import MurfTTSService
 from api.services.pipecat.openai_spoken_tool_calls import OpenAISpokenToolCallMixin
 from api.services.pipecat.spoken_tool_calls import SpokenToolCallMixin
 from api.utils.url_security import validate_user_configured_service_url
+from pipecat.frames import frames
 from pipecat.frames.frames import STTUpdateSettingsFrame
 from pipecat.metrics.metrics import LLMTokenUsage
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -387,6 +389,32 @@ class DograhAnthropicLLMService(AnthropicSpokenToolCallMixin, AnthropicLLMServic
     """Anthropic reports input tokens net of the prompt cache. Dograh's usage
     consumers read cached tokens as part of prompt_tokens, as OpenAI and Gemini
     report them, so the cached tokens are added back."""
+
+    def __init__(self, *, enable_prompt_cache_warmup=False, **kwargs):
+        self.enable_prompt_cache_warmup = enable_prompt_cache_warmup
+        self._cache_warms = {}
+        super().__init__(**kwargs)
+
+    def schedule_prompt_cache_warm(self, context):
+        tools = self.get_llm_adapter().from_standard_tools(context.tools)
+        key = repr((self._settings.model, self._settings.system_instruction, tools))
+        if key in self._cache_warms:
+            return
+        warm_context = LLMContext([{"role": "user", "content": "."}], context.tools)
+        self._cache_warms[key] = asyncio.create_task(self._warm_cache(warm_context))
+
+    async def _warm_cache(self, context):
+        with logger.catch(message="Anthropic prompt cache warmup failed"):
+            await self.run_inference(context, max_tokens=1)
+
+    async def process_frame(self, frame, direction):
+        if (
+            isinstance(frame, (frames.CancelFrame, frames.EndFrame, frames.StopFrame))
+            and self._cache_warms
+        ):
+            for task in self._cache_warms.values():
+                task.cancel()
+        await super().process_frame(frame, direction)
 
     async def start_llm_usage_metrics(self, tokens: LLMTokenUsage):
         tokens.prompt_tokens = tokens.total_tokens - tokens.completion_tokens
@@ -1661,6 +1689,7 @@ def create_llm_service_from_provider(
     provider_order: list[str] | None = None,
     reasoning_effort: str | None = None,
     usage_context: str | None = None,
+    enable_prompt_cache_warmup: bool = False,
 ):
     """Create an LLM service from explicit provider/model/api_key.
 
@@ -1838,6 +1867,7 @@ def create_llm_service_from_provider(
         return DograhAnthropicLLMService(
             enable_direct_mode=enable_direct_mode,
             api_key=api_key,
+            enable_prompt_cache_warmup=enable_prompt_cache_warmup,
             settings=AnthropicLLMSettings(
                 model=model, enable_prompt_caching=True, **sampling_settings
             ),
@@ -2273,6 +2303,9 @@ def _create_single_llm_service(
         correlation_id=correlation_id,
         usage_context=usage_context,
         temperature=getattr(user_config.llm, "temperature", NOT_GIVEN),
+        enable_prompt_cache_warmup=getattr(
+            user_config.llm, "enable_prompt_cache_warmup", False
+        ),
         enable_direct_mode=enable_direct_mode,
         **kwargs,
     )

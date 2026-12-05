@@ -615,6 +615,7 @@ class GoogleLLMService(BaseChatLLMConfiguration):
 @register_llm(provider=ANTHROPIC_PROVIDER)
 class AnthropicLLMConfiguration(BaseChatLLMConfiguration):
     temperature: float | None = temperature_field("anthropic", None)
+    enable_prompt_cache_warmup: bool = False
     provider: Literal[ServiceProviders.ANTHROPIC] = ServiceProviders.ANTHROPIC
     model: str = Field(
         default="claude-haiku-5-5",

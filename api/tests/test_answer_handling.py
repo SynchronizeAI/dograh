@@ -372,6 +372,80 @@ async def test_opening_that_is_never_audible_gives_way_to_the_notice(monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_zero_audio_talkover_waits_then_replays_before_llm_generation():
+    engine, supervisor, _ = notice_call(
+        "interrupted_without_output", opening_notice=NOTICE
+    )
+    first = engine.queue_node_opening.return_value.playback
+    replay = engine.speech_playback.create(greeting=True, timeout=30)
+
+    class Greeting:
+        awaiting_turn = True
+        has_completed_turn = False
+
+        def __init__(self):
+            self.waiting = asyncio.Event()
+            self.stopped = asyncio.Event()
+
+        async def wait_for_turn(self):
+            self.waiting.set()
+            await self.stopped.wait()
+            self.awaiting_turn = False
+            self.has_completed_turn = True
+            return True
+
+    greeting = Greeting()
+    engine.greeting = greeting
+    engine.queue_node_opening = AsyncMock(
+        side_effect=[
+            NodeOpeningResult("greeting", first),
+            NodeOpeningResult("greeting", replay),
+        ]
+    )
+    engine.active_agent.run_llm = AsyncMock()
+    running = asyncio.create_task(handle_answer(engine, supervisor))
+    await asyncio.wait_for(greeting.waiting.wait(), 1)
+    assert engine.queue_node_opening.await_count == 1
+    engine.active_agent.run_llm.assert_not_awaited()
+    engine.end_call_with_reason.assert_not_awaited()
+
+    greeting.stopped.set()
+    async with asyncio.timeout(1):
+        while engine.queue_node_opening.await_count != 2:
+            await asyncio.sleep(0)
+    engine.active_agent.run_llm.assert_not_awaited()
+    replay.has_output = True
+    replay.finish(PlaybackOutcome.PLAYED)
+    await asyncio.wait_for(running, 1)
+
+    assert engine.queue_node_opening.await_count == 2
+    assert engine._gathered_context["opening_notice"] == "played"
+    engine.end_call_with_reason.assert_not_awaited()
+    engine.active_agent.run_llm.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_talkover_past_turn_bound_uses_notice_fallback():
+    engine, supervisor, _ = notice_call(
+        "interrupted_without_output",
+        opening_notice=NOTICE,
+        human_utterance_max_ms=40,
+    )
+    engine.greeting = SimpleNamespace(
+        awaiting_turn=True,
+        has_completed_turn=False,
+        wait_for_turn=AsyncMock(side_effect=asyncio.Event().wait),
+    )
+
+    await asyncio.wait_for(handle_answer(engine, supervisor), 1)
+
+    assert engine.queue_node_opening.await_count == 1
+    assert engine._fetch_recording_audio.await_count == 1
+    assert engine._gathered_context["opening_notice"] == "fallback"
+    engine.end_call_with_reason.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_provisional_opening_that_is_unheard_ends_the_call_unreleased():
     start = AnswerVerdict(AnswerAction.START_OPENING, "silent_window")
     engine, supervisor, _ = notice_call("failed", verdicts=(start, RELEASE))
@@ -453,6 +527,7 @@ async def test_heard_opening_goes_on_without_the_notice_recording(kind):
     await asyncio.wait_for(handle_answer(engine, supervisor), 1)
     engine._fetch_recording_audio.assert_not_awaited()
     engine.end_call_with_reason.assert_not_awaited()
+    engine.queue_node_opening.assert_awaited_once()
     supervisor.release.assert_called_once()
     assert engine._gathered_context["opening_notice"] == "played"
 

@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
+from pipecat.clocks.system_clock import SystemClock
 from pipecat.frames.frames import (
     AggregatedTextFrame,
     BotStartedSpeakingFrame,
@@ -13,21 +14,20 @@ from pipecat.frames.frames import (
     LLMContextFrame,
     LLMTextFrame,
     MetricsFrame,
-    TTSAudioRawFrame,
     TranscriptionFrame,
+    TTSAudioRawFrame,
     TTSSpeakFrame,
     TTSTextFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
     UserTurnResponseCancelFrame,
 )
-from pipecat.metrics.metrics import TTFBMetricsData
+from pipecat.metrics.metrics import LLMTokenUsage, LLMUsageMetricsData, TTFBMetricsData
 from pipecat.observers.base_observer import FramePushed
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
 from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.transports.base_transport import TransportParams
-from pipecat.clocks.system_clock import SystemClock
 from pipecat.utils.asyncio.task_manager import TaskManager
 from websockets.datastructures import Headers
 from websockets.exceptions import InvalidStatus
@@ -500,9 +500,7 @@ async def test_unattributed_cascade_response_stages_are_skipped():
             )
         )
 
-    await turn_observer.handlers["on_bot_started_speaking"](
-        turn_observer, 1, None
-    )
+    await turn_observer.handlers["on_bot_started_speaking"](turn_observer, 1, None)
 
     stage_events = [
         event
@@ -518,10 +516,10 @@ async def test_unattributed_cascade_response_stages_are_skipped():
             "audio_out",
         }
     ]
-    assert [
-        (event["payload"]["stage"], event["turn"])
-        for event in stage_events
-    ] == [("llm_request", 1), ("audio_out", 1)]
+    assert [(event["payload"]["stage"], event["turn"]) for event in stage_events] == [
+        ("llm_request", 1),
+        ("audio_out", 1),
+    ]
 
 
 @pytest.mark.asyncio
@@ -865,3 +863,41 @@ async def test_ttfb_is_forwarded_and_persisted_for_every_stage_tagged_with_kind(
             for event in events
         ] == expected
         assert {event["type"] for event in events} == {"rtf-ttfb-metric"}
+
+
+@pytest.mark.asyncio
+async def test_turn_latency_records_llm_prompt_cache_usage():
+    logs = InMemoryLogsBuffer(workflow_run_id=1)
+    logs.set_current_turn(1)
+    observer = RealtimeFeedbackObserver(ws_sender=None, logs_buffer=logs)
+    usage = LLMTokenUsage(
+        prompt_tokens=100,
+        completion_tokens=5,
+        total_tokens=105,
+        cache_read_input_tokens=80,
+        cache_creation_input_tokens=0,
+    )
+
+    await observer.on_push_frame(
+        _frame_pushed(
+            MetricsFrame(
+                data=[
+                    LLMUsageMetricsData(
+                        processor="DograhAnthropicLLMService#0",
+                        model="claude-haiku-5-5",
+                        value=usage,
+                    )
+                ]
+            ),
+            FrameDirection.DOWNSTREAM,
+        )
+    )
+
+    [event] = logs.get_events()
+    assert event["type"] == "rtf-turn-latency"
+    assert event["turn"] == 1
+    assert event["payload"] == {
+        "stage": "llm_cache_usage",
+        "cache_read_input_tokens": 80,
+        "cache_creation_input_tokens": 0,
+    }

@@ -72,7 +72,7 @@ from pipecat.frames.frames import (
     UserStartedSpeakingFrame,
     UserTurnResponseCancelFrame,
 )
-from pipecat.metrics.metrics import TTFBMetricsData
+from pipecat.metrics.metrics import LLMUsageMetricsData, TTFBMetricsData
 from pipecat.observers.base_observer import BaseObserver, FramePushed
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.transports.base_output import BaseOutputTransport
@@ -125,11 +125,10 @@ class RealtimeFeedbackObserver(BaseObserver):
         self._turn_stages: set[tuple[int, str]] = set()
         self._pending_llm_first_token: tuple[int, str] | None = None
 
-    async def log_turn_stage(
-        self, stage: str, *, timestamp: str | None = None, turn: int | None = None
-    ) -> None:
+    async def log_turn_stage(self, stage: str, **details: str | int | None) -> None:
         if self._logs_buffer is None:
             return
+        timestamp, turn = details.pop("timestamp", None), details.pop("turn", None)
         turn_id = self._logs_buffer.current_turn if turn is None else turn
         if turn_id is None:
             return
@@ -138,7 +137,7 @@ class RealtimeFeedbackObserver(BaseObserver):
             return
         self._turn_stages.add(key)
         await self._append_to_buffer(
-            {"type": "rtf-turn-latency", "payload": {"stage": stage}},
+            {"type": "rtf-turn-latency", "payload": {"stage": stage, **details}},
             timestamp=timestamp,
             turn=turn_id,
         )
@@ -333,9 +332,7 @@ class RealtimeFeedbackObserver(BaseObserver):
             await self._commit_llm_first_token()
         if not cascade_output and (
             isinstance(frame, TTSSpeakFrame)
-            or (
-                isinstance(frame, frames.AggregatedTextFrame) and frame.will_be_spoken
-            )
+            or (isinstance(frame, frames.AggregatedTextFrame) and frame.will_be_spoken)
         ):
             await self.log_turn_stage("first_sentence_complete")
             await self.log_turn_stage("tts_request")
@@ -443,6 +440,12 @@ class RealtimeFeedbackObserver(BaseObserver):
                                 kind=kind,
                             )
                         )
+                elif isinstance(metric_data, LLMUsageMetricsData):
+                    await self.log_turn_stage(
+                        "llm_cache_usage",
+                        cache_read_input_tokens=metric_data.value.cache_read_input_tokens,
+                        cache_creation_input_tokens=metric_data.value.cache_creation_input_tokens,
+                    )
         # Handle pipeline errors
         elif isinstance(frame, ErrorFrame):
             processor_name = str(frame.processor) if frame.processor else None

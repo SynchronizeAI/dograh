@@ -74,6 +74,8 @@ async def warm_prompt_cache(llm, context) -> None:
     for service in services if isinstance(services, list) else [llm]:
         if isinstance(service, GeminiPrefixCacheMixin):
             await service._warm_prompt_cache(context)
+        elif getattr(service, "enable_prompt_cache_warmup", False):
+            service.schedule_prompt_cache_warm(context)
 
 
 class GeminiPrefixCacheMixin:
@@ -131,9 +133,7 @@ class GeminiPrefixCacheMixin:
                 self._prefix_cache_request_details(params)
             )
             if instruction.startswith(prefix):
-                self._ready_prefix_cache(
-                    key, model, prefix, tools, tool_config
-                )
+                self._ready_prefix_cache(key, model, prefix, tools, tool_config)
         except asyncio.CancelledError:
             raise
         except Exception as error:

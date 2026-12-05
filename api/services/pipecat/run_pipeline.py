@@ -286,12 +286,17 @@ def _create_non_realtime_user_turn_start_strategies(
 
 
 def _create_non_realtime_user_turn_stop_strategies(
-    run_configs: dict, *, uses_external_turns: bool
+    run_configs: dict, stt_config=None, *, uses_external_turns: bool
 ):
     """Return user turn stop strategies for non-realtime pipelines."""
 
     if uses_external_turns:
-        return [ExternalUserTurnStopStrategy()]
+        number_hold_timeout = (
+            stt_config.number_hold_ms / 1000
+            if stt_config and stt_config.provider == ServiceProviders.SONIOX
+            else 0
+        )
+        return [ExternalUserTurnStopStrategy(number_hold_timeout=number_hold_timeout)]
 
     if run_configs.get("turn_stop_strategy") == "turn_analyzer":
         smart_turn_params = SmartTurnParams(
@@ -314,6 +319,7 @@ def _create_non_realtime_user_turn_strategies(
     uses_external_turns: bool,
     track_eager_user_turns: bool = False,
     eager_match_policy=None,
+    stt_config=None,
 ):
     start = _create_non_realtime_user_turn_start_strategies(
         run_configs, uses_external_turns=uses_external_turns
@@ -328,7 +334,7 @@ def _create_non_realtime_user_turn_strategies(
     return UserTurnStrategies(
         start=start,
         stop=_create_non_realtime_user_turn_stop_strategies(
-            run_configs, uses_external_turns=uses_external_turns
+            run_configs, stt_config, uses_external_turns=uses_external_turns
         ),
     )
 
@@ -1138,6 +1144,7 @@ async def _run_pipeline_impl(
             uses_external_turns=uses_external_turns,
             track_eager_user_turns=eager_enabled,
             eager_match_policy=_eager_match_policy(stt) if eager_enabled else None,
+            stt_config=user_config.stt,
         )
         turn_start_strategy = run_configs.get(
             "turn_start_strategy", DEFAULT_TURN_START_STRATEGY

@@ -2557,6 +2557,15 @@ class AssemblyAISTTConfiguration(BaseSTTConfiguration):
             "AssemblyAI end of turn on Universal-3 Pro models."
         ),
     )
+    number_hold_ms: int = Field(
+        default=0,
+        ge=0,
+        le=5000,
+        description=(
+            "Extra maximum silence (ms) after a partial transcript ends in a number. "
+            "Set to 0 to disable."
+        ),
+    )
 
 
 @register_stt(provider=GLADIA_PROVIDER)

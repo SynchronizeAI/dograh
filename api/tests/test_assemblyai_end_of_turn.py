@@ -136,6 +136,16 @@ def test_max_turn_silence_setting_reaches_assemblyai():
         AssemblyAISTTConfiguration(api_key="test-key", max_turn_silence=20000)
 
 
+def test_number_hold_ms_setting_reaches_assemblyai_and_defaults_to_zero():
+    service = _service(
+        ASSEMBLYAI_REALTIME_AGENT_MODEL, "ko", "assemblyai", number_hold_ms=1800
+    )
+    default_service = _service(ASSEMBLYAI_REALTIME_AGENT_MODEL, "ko", "assemblyai")
+
+    assert service._settings.number_hold_ms == 1800
+    assert default_service._settings.number_hold_ms == 0
+
+
 def test_assemblyai_end_of_turn_builds_with_stt_fallback():
     config = EffectiveAIModelConfiguration.model_validate(
         {

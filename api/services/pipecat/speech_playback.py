@@ -81,6 +81,7 @@ class SpeechPlayback:
     ):
         self.id = str(uuid.uuid4())
         self.mute_user = mute_user
+        self.interrupt_on_user_speech = False
         self.has_output = False
         # Set at the first output, or when the speech ends without any.
         self.first_output = asyncio.Event()

@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from pipecat.frames.frames import (
+    InterruptionFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
     SpeechBoundaryFrame,
@@ -17,6 +18,8 @@ from api.schemas.tool import CreateToolRequest, ToolMessages
 from api.services.pipecat.speech_playback import PlaybackOutcome, SpeechPlaybackTracker
 from api.services.tool_management import ToolManagementError, validate_tool_references
 from api.services.workflow.tool_execution import ToolExecutionOwner
+from api.services.workflow.pipecat_engine import PipecatEngine
+from api.services.workflow.agent_runtime import AgentRuntime
 from api.services.workflow.tool_messages import tool_messages
 
 
@@ -47,6 +50,8 @@ class Harness:
         self.records = []
         self.owner = ToolExecutionOwner(self, self.agent)
         self.entered = asyncio.Queue()
+        self.hold_tool_speech = False
+        self.last_speech = None
 
     def agent_can_act(self, agent):
         return self.active and agent is self.agent
@@ -58,8 +63,11 @@ class Harness:
         assert kwargs["origin_agent"] is self.agent
         if kwargs["can_queue"]():
             self.spoken.put_nowait(kwargs.get("text", kwargs.get("recording_pk")))
-        speech = self.speech_playback.create()
-        speech.finish(PlaybackOutcome.PLAYED)
+        speech = self.speech_playback.create(mute_user=kwargs.get("mute_user", False))
+        speech.interrupt_on_user_speech = kwargs.get("interrupt_on_user_speech", False)
+        self.last_speech = speech
+        if not self.hold_tool_speech:
+            speech.finish(PlaybackOutcome.PLAYED)
         return speech
 
     async def respond(self, text=None, *, play=False):
@@ -221,6 +229,75 @@ async def test_delays_fire_once_and_stop_on_result(harness):
     await asyncio.sleep(0.22)
     assert harness.spoken.empty()
     assert execution.result == {"name": "slow"}
+
+
+@pytest.mark.asyncio
+async def test_barge_in_stops_waiting_lines_but_keeps_tool_result(harness):
+    harness.hold_tool_speech = True
+    release = asyncio.Event()
+
+    async def slow_tool(params):
+        harness.entered.put_nowait("slow")
+        await release.wait()
+        await params.result_callback({"name": "slow"})
+
+    agent = AgentRuntime(
+        visit_id="visit-1",
+        workflow_id=1,
+        definition_id=None,
+        workflow_name="test",
+        workflow=None,
+        llm=harness.llm,
+        inference_llm=None,
+        variable_extraction_llm=None,
+    )
+    harness.agent = agent
+    result_callback = AsyncMock()
+    params = SimpleNamespace(
+        tool_call_id="slow",
+        function_name="slow",
+        arguments={},
+        result_callback=result_callback,
+    )
+    bound = agent.bind_tool(harness, slow_tool, messages=plan("Checking.", [20]))
+    invocation = asyncio.create_task(bound(params))
+    assert await harness.next_message() == "Checking."
+    assert await harness.entered.get() == "slow"
+    speech = harness.last_speech
+    assert speech is not None
+    assert speech.interrupt_on_user_speech
+    assert not speech.mute_user
+
+    speech.finish(PlaybackOutcome.INTERRUPTED)
+    await asyncio.sleep(0.04)
+    assert harness.spoken.empty()
+    assert not invocation.done()
+
+    release.set()
+    await invocation
+    result_callback.assert_awaited_once_with({"name": "slow"})
+    await agent.finish_tool_calls()
+
+
+@pytest.mark.asyncio
+async def test_user_start_interrupts_only_the_tool_waiting_output():
+    class Output:
+        def __init__(self):
+            self.frames = []
+
+        async def queue_frame(self, frame):
+            self.frames.append(frame)
+
+    speech = SimpleNamespace(interrupt_on_user_speech=True, done=False)
+    engine = SimpleNamespace(
+        speech_playback=SimpleNamespace(pending={"waiting": speech}),
+        _transport_output=Output(),
+    )
+
+    await PipecatEngine._interrupt_tool_waiting_speech(engine)
+
+    assert len(engine._transport_output.frames) == 1
+    assert isinstance(engine._transport_output.frames[0], InterruptionFrame)
 
 
 @pytest.mark.asyncio

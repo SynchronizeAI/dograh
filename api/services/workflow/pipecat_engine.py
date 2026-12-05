@@ -21,6 +21,7 @@ from pipecat.frames.frames import (
     CancelFrame,
     EndFrame,
     FunctionCallResultProperties,
+    InterruptionFrame,
     SpeechBoundaryFrame,
 )
 from pipecat.pipeline.worker import PipelineWorker
@@ -1806,6 +1807,7 @@ class PipecatEngine:
         append_to_context: bool = False,
         persist_to_logs: bool = True,
         mute_user: bool = False,
+        interrupt_on_user_speech: bool = False,
         timeout: float = 35,
         greeting: bool = False,
         greeting_node: Node | None = None,
@@ -1831,6 +1833,7 @@ class PipecatEngine:
             raise ValueError("Provide exactly one speech source")
 
         speech = self.speech_playback.create(timeout=timeout, greeting=greeting)
+        speech.interrupt_on_user_speech = interrupt_on_user_speech
         if greeting:
             self._configure_greeting(
                 speech, greeting_node or self.active_agent.current_node
@@ -1987,6 +1990,15 @@ class PipecatEngine:
                 return True
 
         return False
+
+    async def _interrupt_tool_waiting_speech(self, *_args) -> None:
+        """Stop a waiting line at the transport while leaving tool execution live."""
+        if self._transport_output is None or not any(
+            speech.interrupt_on_user_speech and not speech.done
+            for speech in self.speech_playback.pending.values()
+        ):
+            return
+        await self._transport_output.queue_frame(InterruptionFrame())
 
     def should_interrupt_user_turn(self) -> bool:
         """Greeting word thresholds are enforced by the active start strategy."""

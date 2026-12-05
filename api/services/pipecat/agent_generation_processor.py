@@ -51,12 +51,17 @@ class AgentGenerationProcessor(FrameProcessor):
         generation_started_callback: Optional[Callable[[], Awaitable[None]]] = None,
         llm_text_frame_callback: Optional[Callable[[str], Awaitable[None]]] = None,
         fixed_line_tools: Optional[Callable[[], set[str]]] = None,
+        sentence_release_enabled: bool = False,
+        sentence_release_language: str | None = None,
     ):
         super().__init__()
         self._generation_started_callback = generation_started_callback
         self._llm_text_frame_callback = llm_text_frame_callback
         self._fixed_line_tools = fixed_line_tools
-        self._sentences = KoreanSentenceAggregator()
+        self._sentences = KoreanSentenceAggregator(
+            language=sentence_release_language if sentence_release_enabled else None,
+            release_early=sentence_release_enabled,
+        )
         self._lines: Optional[set[str]] = None
         self._picked = False
         self._held: list[str] = []

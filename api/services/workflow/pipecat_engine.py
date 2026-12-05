@@ -2233,7 +2233,14 @@ class PipecatEngine:
         agent = self._active_agent
         if not agent.is_child:
             return True
-        if not await self.prepare_initial_agent(timeout=timeout):
+        if self._agent_factory is None or self._call_worker is None:
+            logger.error("Cannot start the initial agent without a factory")
+            return False
+
+        await self._agent_factory.attach(agent)
+        if agent.worker is None or agent.retired:
+            return False
+        if not await agent.wait_until_started(timeout=timeout):
             return False
         return await self.activate_agent(agent, timeout=timeout)
 

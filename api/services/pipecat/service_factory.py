@@ -645,7 +645,8 @@ def _stt_configurable_settings(config, *, for_update: bool = False) -> dict[str,
             settings = {"language_codes": [Language(language)] if language else []}
             if getattr(config, "max_turn_silence", None) is not None:
                 settings["max_turn_silence"] = config.max_turn_silence
-            settings["number_hold_ms"] = config.number_hold_ms
+            if getattr(config, "number_hold_ms", 0):
+                settings["number_hold_ms"] = config.number_hold_ms
             return settings
         return {}  # Other AssemblyAI models do not support language steering.
     if provider == ServiceProviders.GLADIA:

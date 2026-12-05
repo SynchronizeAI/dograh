@@ -20,6 +20,31 @@ def _mcp_tool():
 
 
 @pytest.mark.asyncio
+async def test_mcp_is_error_returns_typed_error_result():
+    session = MagicMock()
+    session.call = AsyncMock(return_value=("internal text", True, {"spoken": "Please retry."}))
+    manager = CustomToolManager(MagicMock(active_agent=MagicMock()))
+    handler = manager._create_mcp_handler(session, "mcp__service__lookup")
+    captured = {}
+
+    class Params:
+        function_name = "mcp__service__lookup"
+        tool_call_id = "call-1"
+        arguments = {}
+
+        async def result_callback(self, result, *, properties=None):
+            captured["result"] = result
+            captured["properties"] = properties
+
+    await handler(Params())
+    assert captured["result"] == {
+        "status": "error", "retryable": False,
+        "error": "mcp_tool_error", "spoken": "Please retry.",
+    }
+    assert captured["properties"].is_error is True
+
+
+@pytest.mark.asyncio
 async def test_get_tool_schemas_and_handler_for_mcp(monkeypatch):
     async with running_mcp_server() as base_url:
         tool = _mcp_tool()

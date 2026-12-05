@@ -350,7 +350,7 @@ async def test_timeout_cancels_remaining_delays(harness):
     await execution.task
     await asyncio.sleep(0.08)
     assert harness.spoken.empty()
-    assert harness.records[0]["status"] == "timeout"
+    assert harness.records[0]["status"] == "failed"
 
 
 @pytest.mark.asyncio

@@ -244,10 +244,10 @@ class McpToolSession:
             out.append({"name": raw, "description": s.description or ""})
         return out
 
-    async def call(self, namespaced_name: str, arguments: Dict[str, Any]) -> str:
-        """Invoke an MCP tool by its namespaced LLM name. Returns a string
-        (flattened text content). Raises if the session is unavailable so
-        the caller can map it to a structured error for the LLM."""
+    async def call(
+        self, namespaced_name: str, arguments: Dict[str, Any]
+    ) -> tuple[str, bool, dict | None]:
+        """Invoke a tool and return its text, error flag and structured data."""
         if not self.available or self._session is None:
             raise RuntimeError(f"MCP session unavailable for {namespaced_name}")
         original = self._name_map.get(namespaced_name)
@@ -258,7 +258,7 @@ class McpToolSession:
         for content in getattr(result, "content", []) or []:
             if getattr(content, "text", None):
                 text += content.text
-        return text or "Sorry, the MCP tool returned no content."
+        return (text or "Sorry, the MCP tool returned no content.", bool(getattr(result, "isError", False)), getattr(result, "structuredContent", None))
 
     async def close(self) -> None:
         if self._client is not None:

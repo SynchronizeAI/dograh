@@ -1,7 +1,9 @@
 """Custom tool execution for user-defined HTTP API tools."""
 
+import asyncio
 import json
 import re
+import weakref
 from typing import Any
 
 import httpx
@@ -36,6 +38,36 @@ TYPE_MAP = {
 }
 
 _FULL_PLACEHOLDER = re.compile(r"^\{\{\s*([^|\s}]+)(?:\s*\|[^}]*)?\s*\}\}$")
+_http_clients: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_http_client_locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+async def _get_http_client() -> httpx.AsyncClient:
+    loop = asyncio.get_running_loop()
+    lock = _http_client_locks.setdefault(loop, asyncio.Lock())
+    async with lock:
+        factory = httpx.AsyncClient
+        entry = _http_clients.get(loop)
+        if entry is not None:
+            client, context, entry_factory = entry
+            if entry_factory is factory and getattr(client, "is_closed", False) is not True:
+                return client
+            await context.__aexit__(None, None, None)
+
+        context = factory()
+        client = await context.__aenter__()
+        _http_clients[loop] = (client, context, factory)
+        return client
+
+
+async def close_custom_tool_http_client() -> None:
+    loop = asyncio.get_running_loop()
+    lock = _http_client_locks.setdefault(loop, asyncio.Lock())
+    async with lock:
+        entry = _http_clients.pop(loop, None)
+        if entry is not None:
+            _client, context, _factory = entry
+            await context.__aexit__(None, None, None)
 
 
 def custom_tool_function_name(name: str) -> str:
@@ -303,7 +335,11 @@ async def execute_http_tool(
     preset_params: dict[str, Any] | None = None,
     organization_id: int | None = None,
     include_request_headers: bool = False,
-) -> dict[str, Any]:
+    credential_headers_override: dict[str, str] | None = None,
+    idempotency_key: str | None = None,
+    deadline_ms: int | None = None,
+    return_error: bool = False,
+) -> dict[str, Any] | tuple[dict[str, Any], bool]:
     """Execute an HTTP API tool.
 
     Args:
@@ -338,7 +374,10 @@ async def execute_http_tool(
     # came from the credential so only those values are masked in test previews.
     credential_headers: dict[str, str] = {}
     credential_uuid = config.get("credential_uuid")
-    if credential_uuid and organization_id:
+    if credential_headers_override is not None:
+        credential_headers = dict(credential_headers_override)
+        headers.update(credential_headers)
+    elif credential_uuid and organization_id:
         try:
             credential = await db_client.get_credential_by_uuid(
                 credential_uuid, organization_id
@@ -400,9 +439,15 @@ async def execute_http_tool(
             }
         return result
 
+    def finish(result: dict[str, Any], is_error: bool = False):
+        output = build_result(result)
+        return (output, is_error) if return_error else output
+
     # Get timeout
     timeout_ms = config.get("timeout_ms", 5000)
     timeout_seconds = timeout_ms / 1000
+    if deadline_ms is not None:
+        timeout_seconds = min(timeout_seconds, max(0.001, deadline_ms / 1000))
 
     if preset_params is None:
         try:
@@ -424,7 +469,7 @@ async def execute_http_tool(
                 organization_id=organization_id,
                 tool_name=tool.name,
             )
-            return build_result({"status": "error", "error": str(e)})
+            return finish({"status": "invalid", "retryable": False, "error": "invalid_preset"}, True)
     else:
         preset_arguments = dict(preset_params)
 
@@ -453,17 +498,13 @@ async def execute_http_tool(
         _rendered_url = url
     except ValueError as e:
         logger.error(f"Custom tool '{tool.name}' URL template render failed: {e}")
-        return build_result(
-            {"status": "error", "error": f"URL template rendering failed: {e!s}"}
-        )
+        return finish({"status": "invalid", "retryable": False, "error": "invalid_url_template"}, True)
 
     try:
         validate_user_configured_service_url(url, field_name="config.url")
     except ValueError as e:
         logger.error(f"Custom tool '{tool.name}' URL validation failed: {e}")
-        return build_result(
-            {"status": "error", "error": f"URL validation failed: {e!s}"}
-        )
+        return finish({"status": "invalid", "retryable": False, "error": "invalid_tool_url"}, True)
 
     # Build request: body for POST/PUT/PATCH, query params for GET/DELETE
     body = None
@@ -494,45 +535,54 @@ async def execute_http_tool(
             f"Resolved preset parameters for '{tool.name}': {list(preset_arguments.keys())}"
         )
     try:
-        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
-            response = await client.request(
-                method=method,
-                url=url,
-                headers=headers,
-                json=None if form_encoded else body,
-                data=serialize_form_body(body) if form_encoded and body else None,
-                params=params,
-            )
-
-            # Try to parse JSON response
-            try:
-                response_data = response.json()
-            except Exception:
-                response_data = {"raw_response": response.text}
-
-            result = {
-                "status": "error" if response.status_code >= 400 else "success",
-                "status_code": response.status_code,
-                "data": response_data,
-            }
-
-            logger.debug(
-                f"Custom tool '{tool.name}' completed with status {response.status_code}"
-            )
-            if response.status_code >= 400:
-                log_failure(
-                    classify_http_response(
-                        response.status_code,
-                        f"Custom tool '{tool.name}' returned HTTP "
-                        f"{response.status_code}: {response.text[:200]}",
-                        source=ErrorSource.TOOL,
-                        provider="custom-http",
-                        error_owner="user",
-                    ),
-                    organization_id=organization_id,
-                    tool_name=tool.name,
-                )
-            return build_result(result)
+        if idempotency_key:
+            headers["Idempotency-Key"] = idempotency_key
+        if deadline_ms is not None:
+            headers["X-Tool-Deadline-Ms"] = str(deadline_ms)
+        client = await _get_http_client()
+        response = await client.request(
+            method=method,
+            url=url,
+            headers=headers,
+            timeout=timeout_seconds,
+            json=None if form_encoded else body,
+            data=serialize_form_body(body) if form_encoded and body else None,
+            params=params,
+        )
+        try:
+            response_data = response.json()
+        except Exception:
+            response_data = {"raw_response": response.text}
+        logger.debug(f"Custom tool '{tool.name}' completed with status {response.status_code}")
+        if response.status_code < 400:
+            return finish(response_data if response.status_code == 200 else {
+                "status": "success", "status_code": response.status_code, "data": response_data
+            })
+        log_failure(
+            classify_http_response(
+                response.status_code,
+                f"Custom tool '{tool.name}' returned HTTP {response.status_code}: {response.text[:200]}",
+                source=ErrorSource.TOOL,
+                provider="custom-http",
+                error_owner="user",
+            ),
+            organization_id=organization_id,
+            tool_name=tool.name,
+        )
+        data = response_data if isinstance(response_data, dict) else {}
+        code = response.status_code
+        result = {
+            "status": "invalid" if code == 422 else "unknown" if code >= 500 else "error",
+            "retryable": code in (502, 504) or code == 503 and data.get("retryable") is True,
+            "error": "invalid_tool_request" if code == 422 else "upstream_unavailable" if code >= 500 else "http_request_rejected",
+            "status_code": code,
+        }
+        message = data.get("message") or data.get("error") or data.get("detail")
+        if isinstance(message, str) and message.strip():
+            result["detail"] = message.strip()[:200]
+        if isinstance(data.get("spoken"), str):
+            result["spoken"] = data["spoken"]
+        return finish(result, True)
 
     except httpx.TimeoutException as e:
         log_failure(
@@ -545,12 +595,7 @@ async def execute_http_tool(
             organization_id=organization_id,
             tool_name=tool.name,
         )
-        return build_result(
-            {
-                "status": "error",
-                "error": f"Request timed out after {timeout_seconds} seconds",
-            }
-        )
+        return finish({"status": "unknown", "retryable": True, "error": "tool_timeout"}, True)
     except httpx.RequestError as e:
         log_failure(
             classify_exception(
@@ -562,12 +607,7 @@ async def execute_http_tool(
             organization_id=organization_id,
             tool_name=tool.name,
         )
-        return build_result(
-            {
-                "status": "error",
-                "error": f"Request failed: {e!s}",
-            }
-        )
+        return finish({"status": "unknown", "retryable": isinstance(e, httpx.ConnectError), "error": "tool_unreachable"}, True)
     except Exception as e:
         log_failure(
             classify_exception(
@@ -579,9 +619,4 @@ async def execute_http_tool(
             organization_id=organization_id,
             tool_name=tool.name,
         )
-        return build_result(
-            {
-                "status": "error",
-                "error": f"Tool execution failed: {e!s}",
-            }
-        )
+        return finish({"status": "error", "retryable": False, "error": "tool_internal_error"}, True)

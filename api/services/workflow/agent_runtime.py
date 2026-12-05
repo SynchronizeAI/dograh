@@ -215,6 +215,8 @@ class AgentRuntime:
         accepted: set[str] = set()
         transitions: list[str] = []
         for item in runner_items:
+            if item.error:
+                continue
             binding = self._tool_handlers.get(item.registry_item.handler)
             if binding is None:
                 continue

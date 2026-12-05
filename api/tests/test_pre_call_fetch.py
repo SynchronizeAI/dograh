@@ -15,7 +15,14 @@ async def test_hook_keeps_model_overrides_separate_and_sends_stable_run_key(
     monkeypatch, nested
 ):
     response_data = {
-        "initial_context": {"customer": "Jane", "model_overrides": {"injected": True}},
+        "initial_context": {
+            "customer": "Jane",
+            "model_overrides": {"injected": True},
+            "business_name": "Acme Plumbing",
+            "service_area": "Seoul",
+            "services_offered": ["Drain repair", "Boiler service"],
+            "staff_names": ["Jane Doe", "Alex Kim"],
+        },
         "model_overrides": {"tts": {"settings": {"voice": "Alice"}}},
         "speech_terms": "Acme Roofing,Jane Doe",
     }
@@ -40,7 +47,19 @@ async def test_hook_keeps_model_overrides_separate_and_sends_stable_run_key(
         workflow_run_id=51,
         organization_id=1,
     )
-    assert result.initial_context == {"customer": "Jane"}
+    assert result.initial_context == {
+        "customer": "Jane",
+        "business_name": "Acme Plumbing",
+        "service_area": "Seoul",
+        "services_offered": ["Drain repair", "Boiler service"],
+        "staff_names": ["Jane Doe", "Alex Kim"],
+    }
+    assert result.speech_general == {
+        "business name": "Acme Plumbing",
+        "service area": "Seoul",
+        "services offered": "Drain repair, Boiler service",
+        "staff names": "Jane Doe, Alex Kim",
+    }
     assert result.model_overrides == {"tts": {"settings": {"voice": "Alice"}}}
     assert result.speech_terms == "Acme Roofing,Jane Doe"
     assert result.outcome == "completed"

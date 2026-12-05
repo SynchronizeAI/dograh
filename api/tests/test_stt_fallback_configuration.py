@@ -1,5 +1,6 @@
 """STT fallback policy validation and factory wiring."""
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -169,3 +170,34 @@ def test_masking_hides_stt_fallback_secrets():
     masked = mask_user_config(stt_configuration(error_target=_SCRIBE))
     assert masked["stt_fallback"]["rules"][0]["target"]["model"] == "scribe_v3_live"
     assert "backup-secret" not in str(masked)
+
+
+def test_assemblyai_factory_caps_keyterms_at_streaming_limit():
+    from api.services.pipecat import service_factory
+    from api.services.configuration.registry import ServiceProviders
+
+    service = SimpleNamespace()
+    with (
+        patch.object(service_factory, "_stt_configurable_settings", return_value={}),
+        patch.object(
+            service_factory,
+            "AssemblyAISTTSettings",
+            side_effect=lambda **kwargs: kwargs,
+        ),
+        patch.object(service_factory, "AssemblyAISTTService", return_value=service) as create,
+    ):
+        service_factory.create_single_stt_service(
+            SimpleNamespace(
+                stt=SimpleNamespace(
+                    provider=ServiceProviders.ASSEMBLYAI.value,
+                    api_key="key",
+                    model="universal-streaming",
+                )
+            ),
+            SimpleNamespace(transport_in_sample_rate=16000),
+            keyterms=[f"Term {index}" for index in range(120)],
+        )
+
+    assert create.call_args.kwargs["settings"]["keyterms_prompt"] == [
+        f"Term {index}" for index in range(100)
+    ]

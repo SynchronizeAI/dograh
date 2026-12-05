@@ -26,7 +26,6 @@ ANSWER_TERMINAL_REASONS = (
 )
 
 OPENING_FIRST_AUDIO_SECONDS = 5  # then the playback's own deadline bounds it
-OPENING_TALKOVER_RETRIES = 2
 
 
 def opening_notice_unplayed(context: dict | None) -> bool:
@@ -106,61 +105,35 @@ async def _speak_screening(engine: "PipecatEngine", supervisor) -> bool:
 
 async def _play_opening(
     engine, supervisor, *, provisional: bool, context=None
-) -> tuple[SpeechPlayback | None, bool]:
+) -> SpeechPlayback | None:
     """Play the opening (it carries the AI and recording notice); when it is not
     heard, play the configured recording (no TTS); when that fails too, end the call."""
     speech = None
     heard = False
-    talkover_unresolved = False
     try:
-        retries = 0
-        while True:
-            # This deadline starts after readiness and any recording fetch.
-            result = await engine.queue_node_opening(
-                node_id=engine.active_agent.workflow.start_node_id,
-                previous_node_id=None,
-                generate_if_no_greeting=True,
-                wait_for_playback=False,
-                mute_user=False,
-                opening_context=context,
-                fallback_on_greeting_failure=False,
+        # The deadline below starts after this request returns, once agent
+        # readiness and any recorded-greeting fetch have completed.
+        result = await engine.queue_node_opening(
+            node_id=engine.active_agent.workflow.start_node_id,
+            previous_node_id=None,
+            generate_if_no_greeting=True,
+            wait_for_playback=False,
+            mute_user=False,
+            opening_context=context,
+            fallback_on_greeting_failure=False,
+        )
+        if speech := result.playback:
+            async with asyncio.timeout(OPENING_FIRST_AUDIO_SECONDS):
+                await speech.first_output.wait()
+            await speech.wait()
+        heard = (
+            result.action in ("greeting", "llm")
+            and speech is not None
+            and (
+                speech.outcome is PlaybackOutcome.PLAYED
+                or (speech.outcome is PlaybackOutcome.INTERRUPTED and speech.has_output)
             )
-            speech = result.playback
-            if speech:
-                async with asyncio.timeout(OPENING_FIRST_AUDIO_SECONDS):
-                    await speech.first_output.wait()
-                await speech.wait()
-            heard = (
-                result.action in ("greeting", "llm")
-                and speech is not None
-                and (
-                    speech.outcome is PlaybackOutcome.PLAYED
-                    or (
-                        speech.outcome is PlaybackOutcome.INTERRUPTED
-                        and speech.has_output
-                    )
-                )
-            )
-            talkover = (
-                speech is not None
-                and speech.outcome is PlaybackOutcome.INTERRUPTED
-                and not speech.has_output
-                and engine.greeting.awaiting_turn
-            )
-            if heard or not talkover:
-                break
-            if retries >= OPENING_TALKOVER_RETRIES:
-                talkover_unresolved = True
-                break
-            try:
-                async with asyncio.timeout(
-                    supervisor.config.human_utterance_max_ms / 1000
-                ):
-                    await engine.greeting.wait_for_turn()
-            except TimeoutError:
-                talkover_unresolved = True
-                break
-            retries += 1
+        )
     except TimeoutError:
         logger.warning("Supervised opening was not audible in time")
     except Exception as error:  # noqa: BLE001
@@ -191,17 +164,16 @@ async def _play_opening(
         await engine.end_call_with_reason(
             "opening_notice_failed", abort_immediately=True
         )
-        return None, talkover_unresolved
+        return None
     if provisional:
         supervisor.opening_finished()
-    return (speech if heard else None), talkover_unresolved
+    return speech if heard else None
 
 
 async def _handle_answer(engine: "PipecatEngine", supervisor) -> AnswerAction | None:
     rearms = 0
     opening = None
     speech = None
-    talkover_unresolved = False
     screening = False
     try:
         while not engine.is_call_disposed():
@@ -229,14 +201,12 @@ async def _handle_answer(engine: "PipecatEngine", supervisor) -> AnswerAction | 
                 continue
             if opening is not None:
                 # Wait for completion or interruption before changing playback.
-                speech, talkover_unresolved = await opening
+                speech = await opening
                 if engine.is_call_disposed():
                     return  # an unheard opening ended the call; keep its disposition
             if verdict.action == AnswerAction.RELEASE:
                 if opening is None:
-                    speech, talkover_unresolved = await _play_opening(
-                        engine, supervisor, provisional=False
-                    )
+                    speech = await _play_opening(engine, supervisor, provisional=False)
                 interrupted = (
                     speech is not None and speech.outcome is PlaybackOutcome.INTERRUPTED
                 )
@@ -252,11 +222,7 @@ async def _handle_answer(engine: "PipecatEngine", supervisor) -> AnswerAction | 
                         "answer_message_failed", abort_immediately=True
                     )
                     return
-                if (
-                    not engine._is_realtime
-                    and engine.greeting.awaiting_turn
-                    and not talkover_unresolved
-                ):
+                if not engine._is_realtime and engine.greeting.awaiting_turn:
                     interrupted = await engine.greeting.wait_for_turn()
                 interrupted = interrupted or engine.greeting.has_completed_turn
                 supervisor.release()

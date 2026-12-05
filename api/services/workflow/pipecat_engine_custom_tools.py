@@ -549,6 +549,7 @@ class CustomToolManager:
                         call_tags.append("end_call_tool")
                     self._engine._gathered_context["call_tags"] = call_tags
 
+                self._engine._closing_pending = True
                 # Send result callback first
                 await function_call_params.result_callback(
                     {"status": "success", "action": "ending_call"},
@@ -561,7 +562,10 @@ class CustomToolManager:
                     PlaybackOutcome.SKIPPED,
                     PlaybackOutcome.CLOSED,
                 ):
+                    self._engine._terminal_closing_speech = speech
                     await speech.wait()
+                    if not speech.has_output:
+                        self._engine._terminal_closing_speech = None
                     await self._engine.end_call_with_reason(
                         EndTaskReason.END_CALL.value,
                         abort_immediately=False,

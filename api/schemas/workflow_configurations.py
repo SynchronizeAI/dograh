@@ -125,6 +125,7 @@ class AmbientNoiseConfigurationDefaults(BaseModel):
 class WorkflowConfigurationDefaults(BaseModel):
     model_config = ConfigDict(extra="allow")
     model_configuration_override: ModelConfigurationOverride | None = None
+    closing_message: str | None = Field(default=None, max_length=500)
 
     @model_validator(mode="before")
     @classmethod

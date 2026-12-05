@@ -496,7 +496,7 @@ class TestEndCallViaNodeTransition:
         ):
             await run_engine_test_pipeline(task, engine, transport)
 
-        # The end node generates its closing exactly when end_call was silent.
+        # The end node generates only when end_call itself was silent.
         assert primary.get_current_step() == (2 if goodbye_with_end_call else 3)
         assert test_helper.end_call_reasons == [EndTaskReason.END_CALL.value]
 

@@ -173,7 +173,7 @@ class TestVariableExtractionDuringTransitions:
             ):
                 await run_engine_test_pipeline(task, engine, mock_transport)
 
-        # Should have 3 LLM generations
+        # Start, agent, and prompted end nodes each generate once.
         assert llm.get_current_step() == 3
 
         # Verify extraction was called during transitions

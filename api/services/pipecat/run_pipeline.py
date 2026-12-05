@@ -70,6 +70,7 @@ from api.services.pipecat.service_factory import (
     create_llm_service_from_provider,
     create_realtime_llm_service,
     create_stt_service,
+    create_tts_service,
     get_llm_runtime_configuration,
     stt_uses_assemblyai_end_of_turn,
     stt_uses_eager_end_of_turn,
@@ -1039,6 +1040,10 @@ async def _run_pipeline_impl(
         variable_extraction_llm=variable_extraction_llm,
         workflow=workflow_graph,
         call_context_vars=merged_call_context_vars,
+        closing_tts=create_tts_service(
+            user_config, audio_config, mps_correlation_id,
+            organization_id=workflow.organization_id,
+        ) if user_config.tts else None,
         workflow_run_id=workflow_run_id,
         node_transition_callback=node_transition_callback,
         embeddings_api_key=embeddings_api_key,
@@ -1051,6 +1056,7 @@ async def _run_pipeline_impl(
         is_realtime=is_realtime,
         context_compaction_enabled=context_compaction_enabled,
         call_dispositions=call_dispositions,
+        closing_message=run_configs.get("closing_message"),
         # Voice calls hand final extraction to the completion worker after hangup.
         defer_final_extraction=True,
     )

@@ -31,17 +31,14 @@ if TYPE_CHECKING:
 async def handle_user_idle(engine: "PipecatEngine", aggregator, attempt: int) -> None:
     """Execute the monitor's idle decision; timing and retry state live there."""
     logger.info(f"Handling user_idle, attempt: {attempt}")
-    content = (
-        "The user has been quiet. Politely and briefly ask if they're still there in the language that the user has been speaking so far."
-        if attempt == 1
-        else "The user has been quiet. We will be disconnecting the call now. Wish them a good day in the language that the user has been speaking so far."
-    )
-    engine.call_monitor.reminder = message = {"role": "user", "content": content}
-    await aggregator.push_frame(LLMMessagesAppendFrame([message], run_llm=True))
     if attempt > 1:
         await engine.end_call_with_reason(
             EndTaskReason.USER_IDLE_MAX_DURATION_EXCEEDED.value
         )
+        return
+    content = "The user has been quiet. Politely and briefly ask if they're still there in the language that the user has been speaking so far."
+    engine.call_monitor.reminder = message = {"role": "user", "content": content}
+    await aggregator.push_frame(LLMMessagesAppendFrame([message], run_llm=True))
 
 
 # ---------------------------------------------------------------------------

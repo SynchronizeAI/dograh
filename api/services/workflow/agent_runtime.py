@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, Any
 from loguru import logger
 from pipecat.frames.frames import (
     Frame,
-    FunctionCallResultProperties,
+    FunctionCallResultProperties as CallProps,
     LLMContextFrame,
     TTSSpeakFrame,
 )
@@ -172,6 +172,9 @@ class AgentRuntime:
                     await asyncio.shield(execution.task)
                     if not execution.delivered and engine.agent_can_act(self):
                         execution.delivered = True
+                        if getattr(engine, "_closing_pending", False):
+                            execution.properties = execution.properties or CallProps()
+                            execution.properties.run_llm = False
                         if execution.properties is None:
                             await params.result_callback(execution.result)
                         else:
@@ -189,7 +192,7 @@ class AgentRuntime:
                 if hasattr(params, "result_callback"):
                     await params.result_callback(
                         {"status": "skipped", "reason": "agent_inactive"},
-                        properties=FunctionCallResultProperties(run_llm=False),
+                        properties=CallProps(run_llm=False),
                     )
                 return
             task = asyncio.current_task()
@@ -212,6 +215,13 @@ class AgentRuntime:
         self, llm: LLMService, runner_items: Sequence[FunctionCallRunnerItem]
     ) -> None:
         """Accept the whole batch before a transition can tear down its worker."""
+        nodes = getattr(self.workflow, "nodes", None) or {}
+        if self.current_node and nodes and any(
+            edge.get_function_name() == item.function_name and nodes[edge.target].is_end
+            for edge in self.current_node.out_edges for item in runner_items
+        ):
+            for item in runner_items:
+                item.run_llm = False
         accepted: set[str] = set()
         transitions: list[str] = []
         for item in runner_items:

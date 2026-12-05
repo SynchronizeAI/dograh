@@ -2193,22 +2193,35 @@ class PipecatEngine:
         """Frame sink that reaches the caller without passing through STT."""
         return self._transport_output.queue_frame
 
-    def finalize_initial_agent(self, user_config) -> None:
-        """Bind the first visit's services once the pre-call fetch has settled.
-
-        A cascade agent's LLM and TTS are created here from the configuration
-        the fetch may have patched; a realtime agent's service is call-owned
-        and already in the pipeline. Both record what actually runs on the
-        call context for post-call analytics.
-        """
+    def build_initial_agent_services(self, user_config) -> None:
+        """Create the initial visit's services without recording them on the call."""
         agent = self._active_agent
-        if agent.is_child:
+        if agent.is_child and agent.llm is None:
             if self._agent_factory is None:
                 raise RuntimeError("Cannot build the initial agent without a factory")
             self._agent_factory.populate(agent, user_config=user_config)
+
+    def finalize_initial_agent(self, user_config) -> None:
+        """Record the first visit's services after the pre-call fetch settles."""
+        agent = self._active_agent
+        self.build_initial_agent_services(user_config)
         self._call_context_vars["runtime_configuration"] = dict(
             agent.runtime_configuration
         )
+
+    async def prepare_initial_agent(self, timeout: float = 10.0) -> bool:
+        """Attach the first agent and wait for its worker to start inactive."""
+        agent = self._active_agent
+        if not agent.is_child:
+            return True
+        if self._agent_factory is None or self._call_worker is None:
+            logger.error("Cannot start the initial agent without a factory")
+            return False
+
+        await self._agent_factory.attach(agent)
+        if agent.worker is None or agent.retired:
+            return False
+        return await agent.wait_until_started(timeout=timeout)
 
     async def start_initial_agent(self, timeout: float = 10.0) -> bool:
         """Attach and activate the agent the call starts on.
@@ -2230,6 +2243,32 @@ class PipecatEngine:
         if not await agent.wait_until_started(timeout=timeout):
             return False
         return await self.activate_agent(agent, timeout=timeout)
+
+    async def discard_initial_agent(self, *, reset: bool = False) -> None:
+        """Abort an inactive speculative visit and optionally replace its runtime."""
+        agent = self._active_agent
+        if not agent.is_child:
+            return
+        mcp_sessions = agent.mcp_sessions if reset else None
+        if reset:
+            agent.mcp_sessions = {}
+        await agent.abort("initial agent preparation discarded")
+        if reset:
+            self._active_agent = AgentRuntime(
+                visit_id=new_visit_id(),
+                workflow_id=agent.workflow_id,
+                definition_id=agent.definition_id,
+                workflow_name=agent.workflow_name,
+                workflow=agent.workflow,
+                llm=None,
+                inference_llm=None,
+                variable_extraction_llm=None,
+                is_child=True,
+                entered_at=agent.entered_at,
+                model_configuration_snapshot=dict(agent.model_configuration_snapshot),
+                greeting_override=agent.greeting_override,
+            )
+            self._active_agent.mcp_sessions = mcp_sessions
 
     def begin_initial_agent_startup(self) -> None:
         """Prepare generation while call-owned playback and recognition continue."""

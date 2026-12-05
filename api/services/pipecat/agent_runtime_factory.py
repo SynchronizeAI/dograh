@@ -220,8 +220,7 @@ class AgentRuntimeFactory:
 
         Creates the client objects only; their connections open when the
         visit's worker starts. The run's own definition is used when none is
-        given, which is how the call's first visit is populated once the
-        pre-call fetch has settled.
+        given, including for the call's first visit.
         """
         definition = definition if definition is not None else self._run_definition
         run_configs = (

@@ -124,6 +124,8 @@ class RealtimeFeedbackObserver(BaseObserver):
         self._frames_seen: set[int] = set()
         self._turn_stages: set[tuple[int, str]] = set()
         self._pending_llm_first_token: tuple[int, str] | None = None
+        self._spec_pending = False
+        self._spec_turn: int | None = None
 
     async def log_turn_stage(self, stage: str, **details: str | int | None) -> None:
         if self._logs_buffer is None:
@@ -141,6 +143,11 @@ class RealtimeFeedbackObserver(BaseObserver):
             timestamp=timestamp,
             turn=turn_id,
         )
+
+    async def _log_speculation_stage(self, stage, turn, **payload):
+        if self._logs_buffer and turn is not None:
+            event = {"type": "rtf-turn-latency", "payload": {"stage": stage, **payload}}
+            await self._append_to_buffer(event, turn=turn)
 
     def _remember_llm_first_token(self, turn: int | None = None) -> None:
         if self._logs_buffer is None:
@@ -299,6 +306,23 @@ class RealtimeFeedbackObserver(BaseObserver):
 
         self._frames_seen.add(frame.id)
 
+        log_speculation = self._log_speculation_stage
+        if isinstance(frame, frames.LLMContextFrame) and frame.speculation:
+            self._spec_pending = True
+            self._spec_turn = (
+                self._logs_buffer.current_turn if self._logs_buffer else None
+            )
+            await log_speculation("llm_speculation_start", self._spec_turn)
+        elif isinstance(frame, frames.UserStoppedSpeakingFrame) and self._spec_pending:
+            await log_speculation("llm_speculation_commit", self._spec_turn)
+            self._spec_pending = False
+        elif isinstance(frame, UserTurnResponseCancelFrame) and self._spec_pending:
+            await log_speculation(
+                "llm_speculation_discard", self._spec_turn, wasted_calls=1
+            )
+            self._spec_pending = False
+            self._spec_turn = None
+
         if isinstance(
             frame,
             (
@@ -429,6 +453,14 @@ class RealtimeFeedbackObserver(BaseObserver):
         # measurement is worse than a missing one.
         elif isinstance(frame, MetricsFrame):
             for metric_data in frame.data:
+                saved = getattr(metric_data, "speculation_saved_s", None)
+                if saved is not None:
+                    await log_speculation(
+                        "llm_speculation_time_saved",
+                        self._spec_turn,
+                        time_saved_ms=round(saved * 1000),
+                    )
+                    self._spec_turn = None
                 if isinstance(metric_data, TTFBMetricsData):
                     kind = ttfb_kind(metric_data.processor)
                     if kind:

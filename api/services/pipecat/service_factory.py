@@ -376,12 +376,15 @@ def cascade_uses_external_turns(user_config, turn_stop_strategy=None) -> bool:
     )
 
 
-def stt_uses_eager_end_of_turn(user_config) -> bool:
-    """Only Flux (direct or Dograh-managed) can speculate on its turn ends."""
+def stt_uses_eager_end_of_turn(user_config, turn_stop_strategy=None) -> bool:
+    """Check whether this provider can safely speculate on a committed turn."""
     if user_config is None or getattr(user_config, "stt", None) is None:
         return False
-    return _stt_uses_flux(user_config) and getattr(
-        user_config.stt, "enable_eager_end_of_turn", False
+    stt = user_config.stt
+    return bool(getattr(stt, "enable_eager_end_of_turn", False)) and (
+        _stt_uses_flux(user_config)
+        or _soniox_endpointing(stt)
+        or stt_uses_assemblyai_end_of_turn(user_config, turn_stop_strategy)
     )
 
 
@@ -782,7 +785,7 @@ def create_single_stt_service(
     is_deepgram = user_config.stt.provider == ServiceProviders.DEEPGRAM.value
     deepgram_base_url = _deepgram_base_url(user_config.stt) if is_deepgram else None
     configurable_settings = _stt_configurable_settings(user_config.stt)
-    eager_enabled = stt_uses_eager_end_of_turn(user_config)
+    eager_enabled = stt_uses_eager_end_of_turn(user_config, turn_stop_strategy)
     # Keep the disabled constructor and wire parameters exactly as before,
     # even if a saved configuration retains a custom eager threshold.
     eager_kwargs = {"enable_eager_end_of_turn": True} if eager_enabled else {}
@@ -961,6 +964,7 @@ def create_single_stt_service(
             settings=AssemblyAISTTSettings(**settings_kwargs),
             sample_rate=audio_config.transport_in_sample_rate,
             **({} if not assemblyai_turns else {"vad_force_turn_endpoint": False}),
+            **eager_kwargs,
         )
     elif user_config.stt.provider == ServiceProviders.GLADIA.value:
         settings_kwargs = {"model": user_config.stt.model, **configurable_settings}
@@ -981,6 +985,7 @@ def create_single_stt_service(
             # Soniox ends the turn and the pipeline follows it (external turns).
             vad_force_turn_endpoint=not _soniox_endpointing(user_config.stt),
             sample_rate=audio_config.transport_in_sample_rate,
+            **eager_kwargs,
         )
     elif user_config.stt.provider == ServiceProviders.SPEECHMATICS.value:
         from pipecat.services.speechmatics.stt import (

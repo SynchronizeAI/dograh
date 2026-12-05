@@ -383,6 +383,63 @@ async def test_turn_stage_timestamps_are_persisted_once_with_turn_number():
 
 
 @pytest.mark.asyncio
+async def test_speculation_lifecycle_records_commit_savings_and_wasted_calls():
+    logs = InMemoryLogsBuffer(workflow_run_id=123)
+    logs.set_current_turn(4)
+    observer = RealtimeFeedbackObserver(ws_sender=None, logs_buffer=logs)
+
+    await observer.on_push_frame(
+        _frame_pushed(
+            LLMContextFrame(context=LLMContext(), speculation=True),
+            FrameDirection.DOWNSTREAM,
+        )
+    )
+    await observer.on_push_frame(
+        _frame_pushed(UserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    )
+    await observer.on_push_frame(
+        _frame_pushed(
+            MetricsFrame(
+                data=[
+                    TTFBMetricsData(
+                        processor="MockLLMService",
+                        value=0,
+                        speculation_saved_s=0.25,
+                    )
+                ]
+            ),
+            FrameDirection.DOWNSTREAM,
+        )
+    )
+    await observer.on_push_frame(
+        _frame_pushed(
+            LLMContextFrame(context=LLMContext(), speculation=True),
+            FrameDirection.DOWNSTREAM,
+        )
+    )
+    await observer.on_push_frame(
+        _frame_pushed(UserTurnResponseCancelFrame(), FrameDirection.UPSTREAM)
+    )
+
+    stages = [
+        event["payload"]
+        for event in logs.get_events()
+        if event["type"] == "rtf-turn-latency"
+    ]
+    assert [event["stage"] for event in stages] == [
+        "llm_speculation_start",
+        "llm_request",
+        "llm_speculation_commit",
+        "caller_stop",
+        "llm_speculation_time_saved",
+        "llm_speculation_start",
+        "llm_speculation_discard",
+    ], stages
+    assert stages[4]["time_saved_ms"] == 250
+    assert stages[-1]["wasted_calls"] == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("cancel_frame", "direction", "commit_kind"),
     [

@@ -908,10 +908,8 @@ async def _run_pipeline_impl(
     # Detect realtime mode (speech-to-speech services like OpenAI Realtime, Gemini Live)
     is_realtime = user_config.is_realtime and user_config.realtime is not None
 
-    # Only call-scoped services are built here. A cascade call's first agent
-    # (its LLM and TTS) is a visit-scoped stage, built once the pre-call fetch
-    # has settled in `PipecatEngine.finalize_initial_agent`, so the fetch can
-    # still choose those models. A realtime call's one service is call-owned.
+    # Only call-scoped services are built here. A realtime call's one service
+    # is call-owned; a cascade call's first LLM and TTS are visit-scoped.
     if is_realtime:
         llm = create_realtime_llm_service(user_config, audio_config)
         stt = None

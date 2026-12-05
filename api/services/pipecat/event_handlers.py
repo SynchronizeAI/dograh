@@ -199,13 +199,7 @@ def register_event_handlers(
         return patched or run_model_configuration
 
     async def maybe_trigger_initial_response():
-        """Start the conversation after both pipeline_started and client_connected events.
-
-        The call-start sequence, the same for every transport and both
-        pipeline shapes: ring until the pre-call fetch settles, fold its
-        result into the call, bind the first agent's services, then prepare
-        generation while recorded playback and answer supervision proceed.
-        """
+        """Prepare services alongside fetch, then open with the fetched context applied."""
         if (
             ready_state["pipeline_started"]
             and ready_state["client_connected"]
@@ -223,19 +217,40 @@ def register_event_handlers(
                 )
             )
 
-            fetched = await await_pre_call_fetch()
-            # A hangup while ringing ends the call; there is nobody to open for.
-            if engine.is_call_disposed():
-                return
+            prepare_while_fetching = (
+                pre_call_fetch_task is not None
+                and not pre_call_fetch_task.done()
+                and engine.active_agent.is_child
+            )
+            preparation = None
+            if prepare_while_fetching:
+                engine.build_initial_agent_services(run_model_configuration)
+                preparation = asyncio.create_task(engine.prepare_initial_agent())
 
-            visit_configuration = run_model_configuration
-            if fetched is not None:
-                visit_configuration = await apply_pre_call_fetch(fetched)
+            try:
+                fetched = await await_pre_call_fetch()
+                if preparation is not None:
+                    await asyncio.gather(preparation, return_exceptions=True)
+                if engine.is_call_disposed():
+                    if preparation is not None:
+                        await engine.discard_initial_agent()
+                    return
 
-            # Bind the first agent's services and record what it runs. The
-            # fetch is the last thing that can change them, so this is the
-            # first moment they are known.
-            engine.finalize_initial_agent(visit_configuration)
+                visit_configuration = run_model_configuration
+                if fetched is not None:
+                    visit_configuration = await apply_pre_call_fetch(fetched)
+                    if prepare_while_fetching and fetched.model_overrides is not None:
+                        await engine.discard_initial_agent(reset=True)
+
+                engine.finalize_initial_agent(visit_configuration)
+            except BaseException:
+                if preparation is not None:
+                    if not preparation.done():
+                        preparation.cancel()
+                    await asyncio.gather(preparation, return_exceptions=True)
+                    await engine.discard_initial_agent()
+                raise
+
             engine.active_agent.model_configuration_snapshot = dict(
                 getattr(workflow_run, "model_configuration_snapshot", None) or {}
             )

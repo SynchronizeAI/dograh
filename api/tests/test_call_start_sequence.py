@@ -47,6 +47,7 @@ class Call:
             return_value=SimpleNamespace(queue_frame=AsyncMock())
         )
         self.ring_started = asyncio.Event()
+        self.ring_stopped = asyncio.Event()
         self.engine = PipecatEngine(
             workflow=None, call_context_vars={"customer": "before"}
         )
@@ -61,6 +62,11 @@ class Call:
         self.engine.finalize_initial_agent = Mock(
             side_effect=lambda config: self.events.append(f"finalize:{config}")
         )
+        self.engine.build_initial_agent_services = Mock(
+            side_effect=lambda config: self.events.append(f"build:{config}")
+        )
+        self.engine.prepare_initial_agent = AsyncMock(return_value=True)
+        self.engine.discard_initial_agent = AsyncMock()
         self.engine.record_context = Mock()
         self.engine.is_call_disposed = Mock(return_value=False)
         self.engine.end_call_with_reason = AsyncMock()
@@ -72,6 +78,7 @@ class Call:
             self.ring_started.set()
             await stop_event.wait()
             self.events.append("ring:stop")
+            self.ring_stopped.set()
 
         monkeypatch.setattr(
             "api.services.pipecat.audio_playback.play_hold_audio_loop", ring
@@ -123,6 +130,42 @@ def pending_fetch(result: PreCallFetchResult):
     return asyncio.create_task(fetch()), release
 
 
+def test_finalizing_a_prebuilt_agent_does_not_build_services_again():
+    engine = PipecatEngine(workflow=None, call_context_vars={})
+    engine.active_agent.is_child = True
+    factory = Mock()
+
+    def populate(agent, *, user_config):
+        agent.llm = object()
+        agent.runtime_configuration = {"llm_model": user_config}
+
+    factory.populate.side_effect = populate
+    engine.set_agent_factory(factory)
+
+    engine.build_initial_agent_services(RUN_CONFIG)
+    engine.finalize_initial_agent(RUN_CONFIG)
+
+    factory.populate.assert_called_once_with(
+        engine.active_agent, user_config=RUN_CONFIG
+    )
+    assert engine._call_context_vars["runtime_configuration"] == {
+        "llm_model": RUN_CONFIG
+    }
+
+
+@pytest.mark.asyncio
+async def test_replacing_the_initial_agent_keeps_call_mcp_sessions():
+    engine = PipecatEngine(workflow=None, call_context_vars={})
+    engine.active_agent.is_child = True
+    session = SimpleNamespace(close_managed=AsyncMock())
+    engine.active_agent.mcp_sessions["tool"] = session
+
+    await engine.discard_initial_agent(reset=True)
+
+    assert engine.active_agent.mcp_sessions == {"tool": session}
+    session.close_managed.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_rings_until_the_fetch_settles_then_builds_the_agent_from_it(
     monkeypatch,
@@ -146,10 +189,14 @@ async def test_rings_until_the_fetch_settles_then_builds_the_agent_from_it(
         connected.cancel()
 
     assert call.events == [
+        f"build:{RUN_CONFIG}",
         "ring:start",
         "ring:stop",
         "finalize:patched-configuration",
     ]
+    call.engine.build_initial_agent_services.assert_called_once_with(RUN_CONFIG)
+    call.engine.prepare_initial_agent.assert_awaited_once()
+    call.engine.discard_initial_agent.assert_awaited_once_with(reset=True)
     assert call.engine._call_context_vars["customer"] == "after"
     call.apply_overrides.assert_awaited_once_with(
         organization_id=7,
@@ -213,10 +260,41 @@ async def test_hangup_while_ringing_stops_the_ringer_and_never_starts_the_agent(
         await asyncio.wait_for(connected, 1)
     finally:
         connected.cancel()
-    assert call.events == ["ring:start", "ring:stop"]
+    assert call.events == [
+        f"build:{RUN_CONFIG}",
+        "ring:start",
+        "ring:stop",
+    ]
     call.engine.finalize_initial_agent.assert_not_called()
     call.engine.start_initial_agent.assert_not_awaited()
+    call.engine.discard_initial_agent.assert_awaited_once_with()
     call.persist.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_fetch_failure_discards_the_prepared_agent_and_stays_unopened(monkeypatch):
+    release = asyncio.Event()
+
+    async def fail_fetch():
+        await release.wait()
+        raise RuntimeError("fetch failed")
+
+    call = Call(monkeypatch, fetch_task=asyncio.create_task(fail_fetch()))
+    connected = await call.ready()
+    await asyncio.wait_for(call.ring_started.wait(), 1)
+    release.set()
+
+    with pytest.raises(RuntimeError, match="fetch failed"):
+        await asyncio.wait_for(connected, 1)
+
+    call.engine.build_initial_agent_services.assert_called_once_with(RUN_CONFIG)
+    call.engine.prepare_initial_agent.assert_awaited_once()
+    call.engine.discard_initial_agent.assert_awaited_once_with()
+    call.engine.finalize_initial_agent.assert_not_called()
+    call.engine.start_initial_agent.assert_not_awaited()
+    call.engine.set_node.assert_not_awaited()
+    call.engine.queue_node_opening.assert_not_awaited()
+    assert call.ring_stopped.is_set()
 
 
 @pytest.mark.asyncio
@@ -242,6 +320,75 @@ async def test_a_fetch_that_already_settled_does_not_ring(monkeypatch):
     await asyncio.wait_for(connected, 1)
     assert call.events == [f"finalize:{RUN_CONFIG}"]
     assert call.engine._call_context_vars["customer"] == "after"
+
+
+@pytest.mark.asyncio
+async def test_greeting_waits_for_fetch_and_tts_preparation(monkeypatch):
+    fetched = PreCallFetchResult(
+        initial_context={"customer": "after"}, outcome="completed"
+    )
+    fetch_task, release_fetch = pending_fetch(fetched)
+    call = Call(monkeypatch, fetch_task=fetch_task)
+    preparing, release_preparation = asyncio.Event(), asyncio.Event()
+    preparation_done = False
+
+    async def prepare():
+        nonlocal preparation_done
+        call.events.append("tts:connect:start")
+        preparing.set()
+        await release_preparation.wait()
+        preparation_done = True
+        call.events.append("tts:connect:done")
+        return True
+
+    async def set_node(_node_id):
+        assert call.engine._call_context_vars["customer"] == "after"
+        assert preparation_done
+        call.events.append("node:set")
+
+    async def queue_opening(**_kwargs):
+        assert call.engine._call_context_vars["customer"] == "after"
+        assert preparation_done
+        call.events.append("greeting:request")
+
+    call.engine.prepare_initial_agent.side_effect = prepare
+    call.engine.set_node.side_effect = set_node
+    call.engine.queue_node_opening.side_effect = queue_opening
+    merge_context = event_handlers.merge_external_initial_context
+
+    def record_context_merge(current, external):
+        call.events.append("context:apply")
+        return merge_context(current, external)
+
+    monkeypatch.setattr(
+        event_handlers, "merge_external_initial_context", record_context_merge
+    )
+    connected = await call.ready()
+    try:
+        await asyncio.wait_for(call.ring_started.wait(), 1)
+        await asyncio.wait_for(preparing.wait(), 1)
+        call.engine.finalize_initial_agent.assert_not_called()
+        call.engine.queue_node_opening.assert_not_awaited()
+
+        release_fetch.set()
+        await asyncio.wait_for(call.ring_stopped.wait(), 1)
+        assert call.engine._call_context_vars["customer"] == "before"
+        call.engine.finalize_initial_agent.assert_not_called()
+        call.engine.queue_node_opening.assert_not_awaited()
+
+        release_preparation.set()
+        await asyncio.wait_for(connected, 1)
+    finally:
+        connected.cancel()
+
+    assert call.engine.build_initial_agent_services.call_count == 1
+    assert call.events.index("tts:connect:done") < call.events.index("context:apply")
+    assert call.events.index("context:apply") < call.events.index(
+        "finalize:authorized-configuration"
+    )
+    assert call.events.index("finalize:authorized-configuration") < call.events.index(
+        "node:set"
+    ) < call.events.index("greeting:request")
 
 
 @pytest.mark.asyncio

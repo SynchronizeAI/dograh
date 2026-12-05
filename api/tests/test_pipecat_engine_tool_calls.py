@@ -167,11 +167,13 @@ class TestPipecatEngineToolCalls:
                 num_text_steps=2,
             )
 
-        # Assert that the LLM generation was called a total of 2 times,
-        # 1st time when StartNode was executed, and second time
-        # when EndCall generation happened
+        # The prompted end node generates after the silent transition.
         assert llm.get_current_step() == 2, (
-            "LLM generation should have happened 2 times"
+            "StartNode and end-node LLM generations should run"
+        )
+        assert any(
+            message.get("role") == "tool" and message.get("tool_call_id") == "call_calc"
+            for message in context.messages
         )
 
         # Assert that the context was updated with END_CALL_SYSTEM_PROMPT
@@ -220,12 +222,9 @@ class TestPipecatEngineToolCalls:
             num_text_steps=2,
         )
 
-        # Assert that the LLM generation was called a total of 2 times,
-        # 1st time when StartNode was executed, and second time
-        # when EndCall generation happened. The tool should not invoke
-        # an LLM generation
+        # The prompted end node generates after the silent transition.
         assert llm.get_current_step() == 2, (
-            "LLM generation should have happened 2 times"
+            "StartNode and end-node LLM generations should run"
         )
 
         # Assert that the context was updated with END_CALL_SYSTEM_PROMPT
@@ -268,12 +267,9 @@ class TestPipecatEngineToolCalls:
             num_text_steps=2,
         )
 
-        # Assert that the LLM generation was called a total of 2 times,
-        # 1st time when StartNode was executed, and second time
-        # when EndCall generation happened. The tool should not invoke
-        # an LLM generation
-        assert llm.get_current_step() == 2, (
-            "LLM generation should have happened 2 times"
+        # The transition response is already the goodbye.
+        assert llm.get_current_step() == 1, (
+            "The end node must not generate a second goodbye"
         )
 
         # Assert that the context was updated with END_CALL_SYSTEM_PROMPT
@@ -287,8 +283,8 @@ class TestPipecatEngineToolCalls:
 
         This test verifies that when the LLM generates only a transition tool call,
         the engine properly executes it and transitions to the end node.
-        Since end_call transitions to the end node which triggers another LLM
-        generation, the LLM is called exactly once for the initial StartNode.
+        Since the end node has a prompt, a silent end_call transition triggers
+        one additional LLM generation.
         """
         functions = [
             {
@@ -304,11 +300,8 @@ class TestPipecatEngineToolCalls:
             num_text_steps=1,
         )
 
-        # LLM is called once for the StartNode, then end_call transitions to EndNode
-        # which triggers a second generation
-        assert llm.get_current_step() == 2, (
-            "LLM generation should have happened 2 times"
-        )
+        # The StartNode and prompted end node each generate once.
+        assert llm.get_current_step() == 2, "LLM generation should have happened twice"
 
         # Assert that the context was updated with END_CALL_SYSTEM_PROMPT
         assert llm._settings.system_instruction == END_CALL_SYSTEM_PROMPT

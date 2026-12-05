@@ -302,6 +302,10 @@ class SpeechPlaybackTracker:
         if speech and speech.outcome in (None, PlaybackOutcome.PLAYED):
             return speech
 
+    def latest_response(self, source) -> SpeechPlayback | None:
+        """Return the latest response speech, whatever its outcome."""
+        return self._spoken.get(source)
+
     def cancel_all(self, outcome: PlaybackOutcome = PlaybackOutcome.CLOSED) -> None:
         for observer in self._observers:
             observer.on_playback_cancelled(outcome)

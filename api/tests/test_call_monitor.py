@@ -93,8 +93,17 @@ class ControlledTTS(MockTTSService):
     def __init__(self):
         super().__init__(mock_audio_duration_ms=400, frame_delay=0)
         self.fail = False
+        self.spoken_text = []
+        self.block_text = None
+        self.blocked = asyncio.Event()
+        self.release_block = asyncio.Event()
+        self.release_block.set()
 
     async def run_tts(self, text, context_id):
+        self.spoken_text.append(text)
+        if text == self.block_text:
+            self.blocked.set()
+            await self.release_block.wait()
         if self.fail:
             yield ErrorFrame("simulated TTS failure")
             return
@@ -149,6 +158,10 @@ class ResponseHarness:
         self.engine.active_agent.worker = None
         self.engine.call_monitor.response_timeout = 0.15
         self.engine.call_monitor.tool_timeout = 0.5
+        self.engine._closing_message = "Thank you. Goodbye."
+        self.closing_tts = ControlledTTS()
+        self.engine._closing_tts = self.closing_tts
+        self.engine.set_audio_config(SimpleNamespace(pipeline_sample_rate=16000))
         self.user, self.assistant = LLMContextAggregatorPair(
             self.context,
             user_params=LLMUserAggregatorParams(
@@ -755,6 +768,29 @@ async def test_two_idle_windows_remind_then_disconnect(response):
         "ask if they're still there" in m.get("content", "")
         for m in response.context.messages
     )
+    assert "Thank you. Goodbye." in (
+        response.tts.spoken_text + response.closing_tts.spoken_text
+    )
+    assert not any(
+        "We will be disconnecting" in m.get("content", "")
+        for m in response.context.messages
+    )
+
+
+async def test_idle_closing_finishes_playback_before_hangup(response):
+    response.handle_idle = True
+    response.closing_tts.block_text = "Thank you. Goodbye."
+    response.closing_tts.release_block.clear()
+    await response.request()
+    await asyncio.wait_for(response.closing_tts.blocked.wait(), 2)
+
+    assert not response.engine.is_call_disposed()
+    assert not response.task.done()
+
+    response.closing_tts.release_block.set()
+    await asyncio.wait_for(asyncio.shield(response.task), 2)
+    assert response.engine.is_call_disposed()
+    assert "Thank you. Goodbye." in response.closing_tts.spoken_text
 
 
 @pytest.mark.parametrize("response", [True, False], indirect=True)

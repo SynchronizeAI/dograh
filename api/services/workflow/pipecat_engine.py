@@ -1,7 +1,9 @@
+import wave
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from io import BytesIO
 from typing import (
     TYPE_CHECKING,
     Awaitable,
@@ -53,6 +55,7 @@ from api.services.pipecat.speech_playback import (
     SpeechPlayback,
     SpeechPlaybackTracker,
 )
+from api.services.pipecat.speech_synthesis import synthesize_speech as synthesize
 from api.services.workflow.agent_runtime import AgentRuntime, new_visit_id
 from api.services.workflow.workflow_graph import Node, WorkflowGraph
 
@@ -120,6 +123,8 @@ CALL_STATUS_CONTEXT_KEY = "call_status"
 # p50 1.4s / p90 4.0s / max 21.3s, so this cuts off the tail and nothing else.
 FINAL_EXTRACTION_TIMEOUT_SECONDS = 10.0
 INITIAL_AGENT_STARTUP_TIMEOUT_SECONDS = 20.0
+CLOSING_PLAYBACK_TIMEOUT_SECONDS = 35.0
+CLOSING_TERMINATION_STATUSES = {EndTaskReason.USER_IDLE_MAX_DURATION_EXCEEDED.value, EndTaskReason.CALL_DURATION_EXCEEDED.value}  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -157,6 +162,8 @@ class PipecatEngine:
         run_transition_variable_extraction_in_background: bool = True,
         call_dispositions: Sequence[CallDispositionOption] | None = None,
         defer_final_extraction: bool = False,
+        closing_message: str | None = None,
+        closing_tts=None,
     ):
         self._call_worker = task
         self._is_realtime = is_realtime
@@ -204,9 +211,13 @@ class PipecatEngine:
             run_transition_variable_extraction_in_background
         )
         self._call_dispositions = tuple(call_dispositions or ())
+        self._closing_message, self._closing_tts = closing_message, closing_tts
         self._initialized = False
         self._call_disposed = False
         self._shutdown_task: asyncio.Task | None = None
+        self._terminal_closing_cancelled = asyncio.Event()
+        self._terminal_closing_speech: SpeechPlayback | None = None
+        self._closing_pending = self._terminal_generation_pending = False
         self._initial_agent_startup: asyncio.Task[bool] | None = None
         self._gathered_context: dict = {}
         self._response_timeout_task: Optional[asyncio.Task] = None
@@ -550,34 +561,33 @@ class PipecatEngine:
 
                 next_node = agent.workflow.nodes[transition_to_node]
                 is_end_node = next_node.is_end
-                spoken = None
                 if is_end_node:
                     # Speech in the response that called this is already the closing.
-                    spoken = self.speech_playback.spoken_response(agent.llm)
-                    # Else register before the tool result can trigger generation.
-                    closing_speech = spoken or self.speech_playback.expect_response(
-                        source=agent.llm
-                    )
-                    self._mute_pipeline = True
+                    spoken = self.speech_playback.latest_response(agent.llm)
+                    self._closing_pending = self._mute_pipeline = True
+                    self._terminal_closing_speech = spoken
 
                 async def on_context_updated() -> None:
                     """Finish an end node after its response reaches the caller."""
                     if is_end_node:
-                        # This callback runs in its own task, leaving input audio,
-                        # model generation, and transport playback free to continue.
-                        # EndFrame closes realtime sessions; transport draining
-                        # alone cannot recover audio the model hasn't sent yet.
-                        played = await closing_speech.wait()
-                        if (
-                            not played
-                            and spoken is not None
-                            and self.agent_can_act(agent)
-                        ):
-                            fallback_speech = self.speech_playback.expect_response(
-                                source=agent.llm
+                        has_prompt = bool(next_node.prompt and next_node.prompt.strip())
+                        if spoken is None and has_prompt:
+                            speech = self.speech_playback.expect_response(
+                                source=agent.llm,
+                                mute_user=True,
+                                timeout=CLOSING_PLAYBACK_TIMEOUT_SECONDS,
                             )
-                            await agent.run_llm(self.context)
-                            await fallback_speech.wait()
+                            self._terminal_closing_speech = speech
+                            self._terminal_generation_pending = True
+                            try:
+                                await agent.run_llm(self.context)
+                                await speech.wait()
+                            except Exception:
+                                logger.exception("End-node closing generation failed")
+                            finally:
+                                self._terminal_generation_pending = False
+                            if speech.outcome is not PlaybackOutcome.PLAYED:
+                                self._terminal_closing_speech = None
                         if self.agent_can_act(agent):
                             await self.end_call_with_reason(
                                 EndTaskReason.END_CALL.value
@@ -590,7 +600,7 @@ class PipecatEngine:
                     # for the caller answers on the caller's next turn.
                     run_llm=(
                         False
-                        if spoken
+                        if is_end_node
                         or (speech_queued and not next_node.respond_immediately)
                         else None
                     ),
@@ -1625,7 +1635,57 @@ class PipecatEngine:
             self._shutdown_task = asyncio.create_task(
                 self._end_call(call_status, abort_immediately), name="call-shutdown"
             )
+        elif call_status == EndTaskReason.USER_HANGUP.value and self._closing_pending:
+            self._shutdown_override = (call_status, abort_immediately)
+            self._terminal_closing_cancelled.set()
+            if self._terminal_closing_speech and not self._terminal_closing_speech.done:
+                self._terminal_closing_speech.finish(PlaybackOutcome.INTERRUPTED)
         await asyncio.shield(self._shutdown_task)
+
+    async def _queue_closing_speech(self, text: str) -> SpeechPlayback:
+        limit = CLOSING_PLAYBACK_TIMEOUT_SECONDS
+        if self._closing_tts is not None:
+            rate = self._audio_config.pipeline_sample_rate
+            wav = await synthesize(
+                self._closing_tts, text, sample_rate=rate, timeout=limit
+            )
+            with wave.open(BytesIO(wav), "rb") as source:
+                audio = source.readframes(source.getnframes())
+                return await self.queue_speech(
+                    audio=audio, transcript=text, mute_user=True, timeout=limit
+                )
+        return await self.queue_speech(
+            text, mute_user=True, timeout=limit, origin_agent=self.active_agent
+        )
+
+    async def _play_terminal_closing(self) -> None:
+        text = self._closing_message
+        if text and text.strip():
+            text = render_template(text, self._call_context_vars or {})
+        if not text or not text.strip():
+            logger.info("No closing message configured; ending call without one")
+            return
+
+        async def speak() -> None:
+            self._terminal_closing_speech = await self._queue_closing_speech(text)
+            await self._terminal_closing_speech.wait()
+
+        closing = asyncio.create_task(speak())
+        cancelled = asyncio.create_task(self._terminal_closing_cancelled.wait())
+        try:
+            done, _ = await asyncio.wait(
+                (closing, cancelled), timeout=CLOSING_PLAYBACK_TIMEOUT_SECONDS,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if closing in done:
+                await closing
+        except Exception:
+            logger.exception("Could not play terminal closing line")
+        finally:
+            self._terminal_closing_speech = None
+            for task in (closing, cancelled):
+                task.cancel()
+            await asyncio.gather(closing, cancelled, return_exceptions=True)
 
     async def _end_call(
         self,
@@ -1642,9 +1702,23 @@ class PipecatEngine:
             logger.debug(f"Call already Disposed: {self._call_disposed}")
             return
 
-        self._call_disposed = True
+        terminal_closing = call_status in CLOSING_TERMINATION_STATUSES or (
+            call_status == EndTaskReason.END_CALL.value and self._closing_pending
+        )
+        self._closing_pending = terminal_closing
+        if not terminal_closing:
+            self._call_disposed = True
         await self.opening.close()
         await self.cancel_initial_agent_startup()
+        if terminal_closing:
+            self._mute_pipeline = True
+            speech = self._terminal_closing_speech
+            if speech is None:
+                self.speech_playback.cancel_all()
+            await self.greeting.flush()
+            await (self._play_terminal_closing() if speech is None else speech.wait())
+            if override := self.__dict__.get("_shutdown_override"):
+                call_status, abort_immediately = override
         self.speech_playback.cancel_all()
 
         # Mute the pipeline
@@ -1672,6 +1746,7 @@ class PipecatEngine:
             await coordinator.invalidate(call_status)
 
         await self.finish_tool_calls()
+        self._call_disposed = True
 
         notice_unplayed = opening_notice_unplayed(self._gathered_context)
         if notice_unplayed:
@@ -2281,9 +2356,11 @@ class PipecatEngine:
         from api.services.workflow.agent_transfer import TransferPhase
 
         coordinator = self._transfer_coordinator
-        return self.agent_can_act(runtime) and (
-            not self.transfer_in_progress or coordinator.phase is TransferPhase.OPENING
-        )
+        if not self.agent_can_act(runtime):
+            return False
+        if self._closing_pending and not self._terminal_generation_pending:
+            return False
+        return not self.transfer_in_progress or coordinator.phase is TransferPhase.OPENING
 
     def install_agent(
         self,

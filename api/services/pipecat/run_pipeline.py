@@ -113,6 +113,10 @@ from pipecat.turns.user_start import (
     ExternalUserTurnStartStrategy,
     MinWordsUserTurnStartStrategy,
 )
+from pipecat.turns.user_start.barge_in_words import (
+    ACKNOWLEDGEMENT_TOKENS,
+    INTERRUPTION_TOKENS,
+)
 from pipecat.turns.user_start.transcription_user_turn_start_strategy import (
     TranscriptionUserTurnStartStrategy,
 )
@@ -257,9 +261,19 @@ def _create_non_realtime_user_turn_start_strategies(
         turn_start_strategy = DEFAULT_TURN_START_STRATEGY
 
     if turn_start_strategy == "min_words":
+        filter_options = (
+            {
+                "ack_tokens": ACKNOWLEDGEMENT_TOKENS,
+                "interrupt_tokens": INTERRUPTION_TOKENS,
+                "ignore_filler_only": True,
+            }
+            if run_configs.get("turn_start_ack_filter", False)
+            else {}
+        )
         return [
             MinWordsUserTurnStartStrategy(
-                min_words=_resolve_turn_start_min_words(run_configs)
+                min_words=_resolve_turn_start_min_words(run_configs),
+                **filter_options,
             )
         ]
 

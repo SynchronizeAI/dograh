@@ -27,6 +27,10 @@ from pipecat.turns.user_start import (
     MinWordsUserTurnStartStrategy,
     TranscriptionUserTurnStartStrategy,
 )
+from pipecat.turns.user_start.barge_in_words import (
+    ACKNOWLEDGEMENT_TOKENS,
+    INTERRUPTION_TOKENS,
+)
 from pipecat.turns.user_start.vad_user_turn_start_strategy import (
     VADUserTurnStartStrategy,
 )
@@ -42,6 +46,7 @@ from pipecat.turns.user_turn_strategies import (
 )
 
 import api.services.pipecat.run_pipeline as run_pipeline_module
+from api.schemas.workflow_configurations import WorkflowConfigurationDefaults
 from api.services.configuration.registry import ServiceProviders
 from api.services.pipecat.run_pipeline import (
     DEFAULT_TURN_START_MIN_WORDS,
@@ -268,6 +273,27 @@ def test_non_realtime_can_use_min_words_start_strategy():
     assert len(strategies) == 1
     assert isinstance(strategies[0], MinWordsUserTurnStartStrategy)
     assert strategies[0]._min_words == 4
+
+
+def test_ack_filter_is_opt_in_and_wires_shared_english_korean_lexicon():
+    defaults = WorkflowConfigurationDefaults(turn_start_strategy="min_words")
+    assert defaults.turn_start_ack_filter is False
+    disabled = _create_non_realtime_user_turn_start_strategies(
+        defaults.model_dump(), uses_external_turns=False
+    )[0]
+    assert disabled._ack_tokens == frozenset()
+    assert disabled._interrupt_tokens == frozenset()
+    assert disabled._ignore_filler_only is False
+
+    enabled = WorkflowConfigurationDefaults(
+        turn_start_strategy="min_words", turn_start_ack_filter=True
+    )
+    strategy = _create_non_realtime_user_turn_start_strategies(
+        enabled.model_dump(), uses_external_turns=False
+    )[0]
+    assert strategy._ack_tokens == ACKNOWLEDGEMENT_TOKENS
+    assert strategy._interrupt_tokens == INTERRUPTION_TOKENS
+    assert strategy._ignore_filler_only is True
 
 
 def test_external_turn_stt_honors_an_explicit_min_words_request():

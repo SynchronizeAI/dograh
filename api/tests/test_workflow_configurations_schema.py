@@ -25,6 +25,7 @@ from api.schemas.workflow_configurations import (
 def test_max_call_duration_default_within_bounds():
     config = WorkflowConfigurationDefaults()
     assert config.max_call_duration == DEFAULT_MAX_CALL_DURATION_SECONDS
+    assert config.turn_start_ack_filter is False
 
 
 def test_max_call_duration_accepts_cap():

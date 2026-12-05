@@ -244,6 +244,32 @@ async def test_bot_silent_after_user_turn_snapshot():
     assert silent.detail["muted"] is False
 
 
+async def test_turn_start_decision_is_snapshotted_on_turn_and_interruption_events():
+    sink = _RecordingSink()
+    observer = _observer(sink=sink)
+
+    class _Strategy:
+        def __init__(self):
+            self.last_decision = {
+                "words": 1,
+                "class": "interruption",
+                "bot_active": True,
+            }
+
+    strategy = _Strategy()
+    observer.on_user_turn_started(strategy)
+    strategy.last_decision["class"] = "speech"
+    await observer.on_push_frame(_pushed(InterruptionFrame()))
+
+    expected = {
+        "words": 1,
+        "class": "interruption",
+        "bot_active": True,
+    }
+    assert sink.first(ev.USER_TURN_STARTED).detail["decision"] == expected
+    assert sink.first(ev.INTERRUPTION).detail["decision"] == expected
+
+
 async def test_bot_speech_cancels_the_silence_watchdog():
     sink = _RecordingSink()
     observer = _observer(sink=sink)

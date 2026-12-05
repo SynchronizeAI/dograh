@@ -462,7 +462,7 @@ async def test_spoken_aggregated_sentence_marks_first_sentence_and_tts_request()
 
 
 @pytest.mark.asyncio
-async def test_cascade_generation_records_first_token_to_tts_request():
+async def test_unattributed_cascade_response_stages_are_skipped():
     logs = InMemoryLogsBuffer(workflow_run_id=123)
     coordinator = TranscriptLogCoordinator(logs)
     turn_observer = _FakeAggregator()
@@ -500,7 +500,9 @@ async def test_cascade_generation_records_first_token_to_tts_request():
             )
         )
 
-    await turn_observer.handlers["on_bot_started_speaking"](turn_observer, 1, None)
+    await turn_observer.handlers["on_bot_started_speaking"](
+        turn_observer, 1, None
+    )
 
     stage_events = [
         event
@@ -516,13 +518,10 @@ async def test_cascade_generation_records_first_token_to_tts_request():
             "audio_out",
         }
     ]
-    assert [(event["payload"]["stage"], event["turn"]) for event in stage_events] == [
-        ("llm_request", 1),
-        ("llm_first_token", 2),
-        ("first_sentence_complete", 2),
-        ("tts_request", 2),
-        ("audio_out", 1),
-    ]
+    assert [
+        (event["payload"]["stage"], event["turn"])
+        for event in stage_events
+    ] == [("llm_request", 1), ("audio_out", 1)]
 
 
 @pytest.mark.asyncio

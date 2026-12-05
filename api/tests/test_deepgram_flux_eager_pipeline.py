@@ -193,6 +193,32 @@ async def test_withdrawn_flux_guess_never_reaches_tts(eager_pipeline, withdrawal
     assert [f.speculation for f in h.requests()] == [True, False]
 
 
+@pytest.mark.parametrize("withdrawal", ["TurnResumed", "different transcript"])
+async def test_withdrawn_flux_tool_guess_never_runs_handler(eager_pipeline, withdrawal):
+    h = eager_pipeline
+    h.primary.set_mock_steps(
+        [
+            MockLLMService.create_function_call_chunks("book", {}),
+            MockLLMService.create_text_chunks("Correct answer."),
+        ]
+    )
+    handler = AsyncMock()
+    h.llm.register_function("book", handler)
+    await h.event("StartOfTurn", "Book")
+    await h.event("EagerEndOfTurn", "Book a flight")
+    await wait_until(lambda: h.primary.get_current_step() == 1)
+    await asyncio.sleep(0.05)
+    handler.assert_not_awaited()
+    assert h.spoken == []
+    if withdrawal == "TurnResumed":
+        await h.event("TurnResumed")
+    await h.event("EndOfTurn", "Book a hotel instead")
+    await wait_until(lambda: bool(h.spoken))
+    handler.assert_not_awaited()
+    assert h.spoken == ["Correct answer."]
+    assert [f.speculation for f in h.requests()] == [True, False]
+
+
 async def test_confirmed_flux_guess_releases_once(eager_pipeline):
     h = eager_pipeline
     h.primary.set_mock_steps([MockLLMService.create_text_chunks("Prepared answer.")])
@@ -231,4 +257,6 @@ async def test_speculative_tools_wait_for_flux_commit(eager_pipeline):
     await h.event("EndOfTurn", "Book a flight")
     await wait_until(lambda: handler.await_count > 0)
     handler.assert_awaited_once()
-    assert [f.speculation for f in h.requests()][:2] == [True, False]
+    assert [f.speculation for f in h.requests()] == (
+        [True] if isinstance(h.llm, FallbackLLMProcessor) else [True, False]
+    )

@@ -163,6 +163,20 @@ def install_streams(harness, monkeypatch, primary, backup):
         )
 
 
+def observe_tool_boundaries(harness):
+    reached = asyncio.Event()
+    for sink in harness.llm._boundaries[1::2]:
+        push = sink._downstream_push_frame
+
+        async def observe(frame, direction, push=push):
+            if isinstance(frame, FunctionCallsFromLLMInfoFrame):
+                reached.set()
+            await push(frame, direction)
+
+        sink._downstream_push_frame = observe
+    return reached
+
+
 @pytest.fixture
 def fallback_logs():
     messages = []
@@ -1097,7 +1111,7 @@ async def test_winner_metrics_rebase_after_generation_finishes_before_commit(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_backup", [False, True], ids=["primary", "backup"])
-async def test_speculative_tools_cancel_both_directions_without_execution(
+async def test_speculative_tools_are_held_until_withdrawal_without_execution(
     harness, monkeypatch, use_backup
 ):
     tools = Stream(
@@ -1110,23 +1124,58 @@ async def test_speculative_tools_cancel_both_directions_without_execution(
     install_streams(harness, monkeypatch, primary, backup)
     handler = AsyncMock()
     harness.llm.register_function("book", handler)
+    boundary = observe_tool_boundaries(harness)
 
-    assert await generate(harness, speculation=True) == []
+    await harness.llm.queue_frame(LLMContextFrame(LLMContext(), speculation=True))
+    await asyncio.wait_for(boundary.wait(), 1)
 
+    handler.assert_not_awaited()
+    assert not harness.llm._latest[1 if use_backup else 0].task.done()
+    assert not any(
+        isinstance(frame, FunctionCallsFromLLMInfoFrame)
+        for frame in harness.downstream.frames
+    )
+    await control(harness, UserTurnResponseCancelFrame())
+    await asyncio.wait_for(tools.closed.wait(), 1)
     handler.assert_not_awaited()
     assert tools.closed.is_set()
     assert not harness.llm._speculation_gate.is_speculating
-    for capture in (harness.upstream, harness.downstream):
-        cancellations = [
-            frame
-            for frame in capture.frames
-            if isinstance(frame, UserTurnResponseCancelFrame)
-        ]
-        assert len(cancellations) == 1
-        assert type(cancellations[0]) is UserTurnResponseCancelFrame
-        assert not any(
-            isinstance(frame, FunctionCallsFromLLMInfoFrame) for frame in capture.frames
+    assert not any(
+        isinstance(frame, FunctionCallsFromLLMInfoFrame)
+        for capture in (harness.upstream, harness.downstream)
+        for frame in capture.frames
+    )
+
+
+@pytest.mark.asyncio
+async def test_speculative_tool_boundary_is_released_once_after_commit(harness, monkeypatch):
+    from pipecat.frames.frames import UserStoppedSpeakingFrame
+
+    tools = Stream(
+        chunk(
+            parts=[Part(function_call=FunctionCall(name="book", args={}, id="booking"))]
         )
+    )
+    install_streams(harness, monkeypatch, tools, Stream())
+    handler = AsyncMock()
+    harness.llm.register_function("book", handler)
+    boundary = observe_tool_boundaries(harness)
+
+    generating = asyncio.create_task(generate(harness, speculation=True))
+    await asyncio.wait_for(boundary.wait(), 1)
+    handler.assert_not_awaited()
+    assert not any(
+        isinstance(frame, FunctionCallsFromLLMInfoFrame)
+        for frame in harness.downstream.frames
+    )
+
+    await control(harness, UserStoppedSpeakingFrame())
+    assert await generating == []
+    handler.assert_awaited_once()
+    assert sum(
+        isinstance(frame, FunctionCallsFromLLMInfoFrame)
+        for frame in harness.downstream.frames
+    ) == 1
 
 
 @pytest.mark.asyncio

@@ -92,6 +92,59 @@ def normalized(speech):
     return " ".join(speech.split())
 
 
+def test_anthropic_xml_invoke_recovers_typed_arguments_at_any_split():
+    tools = {
+        "record_answer_ko": {
+            "type": "object",
+            "properties": {"answer": {"type": "string"}, "count": {"type": "integer"}},
+            "required": ["answer", "count"],
+        }
+    }
+    text = (
+        '확인했습니다. <function_calls><invoke name="record_answer_ko">'
+        '<parameter name="answer">내부 답변</parameter>'
+        '<parameter name="count">3</parameter></invoke></function_calls> 계속하겠습니다.'
+    )
+    for split in range(len(text) + 1):
+        speech, calls = parse([text[:split], text[split:]], tools=tools)
+        assert normalized(speech) == "확인했습니다. 계속하겠습니다.", (split, speech)
+        assert calls == [("record_answer_ko", {"answer": "내부 답변", "count": 3})]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '<invoke name="unknown"><parameter name="value">secret</parameter></invoke>',
+        '<invoke name="end_call"><parameter name="value">unfinished',
+        (
+            '<function_calls><invoke name="end_call"><parameter name="x">1</parameter>'
+            '<parameter name="x">2</parameter></invoke></function_calls>'
+        ),
+    ],
+)
+def test_unavailable_or_malformed_xml_tool_blocks_are_suppressed(text):
+    speech, calls = parse([text])
+    assert speech == ""
+    assert calls == []
+
+
+@pytest.mark.parametrize("particle", ["로", "를", "을", "가", "이", "는"])
+def test_korean_tool_identifier_with_particle_is_suppressed_at_any_split(particle):
+    tools = {"record_answer_ko": {"type": "object", "properties": {}}}
+    text = f"확인 후 record_answer_ko{particle} 저장할게요."
+    for split in range(len(text) + 1):
+        speech, calls = parse([text[:split], text[split:]], tools=tools)
+        assert normalized(speech) == "확인 후 저장할게요.", (split, speech)
+        assert calls == []
+
+
+@pytest.mark.parametrize(
+    "text", ["안녕하세요, 오늘 도와드릴게요.", "안녕하세요. 무엇을 도와드릴까요?"]
+)
+def test_korean_sentences_without_tool_syntax_pass_unchanged(text):
+    assert parse(list(text)) == (text, [])
+
+
 @pytest.mark.parametrize("spoken_output", [True, False])
 @pytest.mark.parametrize("closed", [True, False])
 def test_paired_call_envelopes_do_not_execute_nested_tool_text(spoken_output, closed):

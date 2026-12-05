@@ -42,6 +42,7 @@ from api.services.pipecat.tracing_config import (
     load_all_org_langfuse_credentials,
 )
 from api.services.pipecat.tts_cache.runtime import close_speech_cache
+from api.services.workflow.tools.custom_tool import close_custom_tool_http_client
 from api.services.worker_sync.manager import (
     WorkerSyncManager,
     set_worker_sync_manager,
@@ -100,6 +101,7 @@ async def lifespan(app: FastAPI):
 
             await finish_streaming_text_chat_turns()
             await call_event_delivery.shutdown()
+            await close_custom_tool_http_client()
             try:
                 await sync_manager.stop()
             finally:

@@ -4,6 +4,7 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from google.genai.types import FinishReason, FunctionCall, Part
 from pipecat.clocks.system_clock import SystemClock
@@ -24,11 +25,121 @@ from api.services.pipecat.service_factory import (
     DograhLLMService,
 )
 from api.services.workflow.pipecat_engine import PipecatEngine
+from api.services.workflow.tool_execution import ToolExecutionOwner
 from api.tests import test_fallback_llm_processor as fallback
 from api.tests import test_gemini_spoken_tool_calls as gemini
 from api.tests import test_openai_spoken_tool_calls as openai
 
 harness = fallback.harness
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first", "expected_attempts", "expected_status"),
+    [("503", 2, "completed"), ("connect", 2, "completed"),
+     ("422", 1, "failed"), ("500", 1, "failed"), ("200", 1, "completed"),
+     ("deadline", 1, "failed")],
+)
+async def test_http_retry_policy_and_run_record(
+    monkeypatch, first, expected_attempts, expected_status
+):
+    from api.services.workflow.tools import custom_tool
+
+    tool = SimpleNamespace(
+        name="save", tool_uuid="tool", definition={"config": {
+            "method": "POST", "url": "https://example.com", "timeout_ms": 5000,
+        }},
+    )
+    sent = []
+    responses = []
+    if first == "connect":
+        responses.append(httpx.ConnectError("offline"))
+    elif first == "deadline":
+        responses.append(SimpleNamespace(
+            status_code=503, text="busy",
+            json=lambda: {"retryable": True, "spoken": "Wait."},
+        ))
+    elif first != "200":
+        status = int(first)
+        responses.append(SimpleNamespace(
+            status_code=status, text="failed",
+            json=lambda: {"retryable": status == 503, "spoken": "Wait."},
+        ))
+    if expected_attempts == 2 or first == "200":
+        responses.append(SimpleNamespace(
+            status_code=200, text='{"status":"saved"}',
+            json=lambda: {"status": "saved", "retryable": first == "200"},
+        ))
+    client = AsyncMock()
+
+    async def request(**kwargs):
+        sent.append(kwargs)
+        response = responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    client.request.side_effect = request
+    monkeypatch.setattr(custom_tool, "_get_http_client", AsyncMock(return_value=client))
+    records = []
+    engine = SimpleNamespace(_workflow_run_id="run-9", record_tool_result=records.append)
+    agent = SimpleNamespace(visit_id="visit-1")
+    owner = ToolExecutionOwner(engine, agent)
+    params = SimpleNamespace(
+        function_name="save", tool_call_id="call-7", arguments={}, result_callback=None,
+    )
+
+    async def handler(call):
+        remaining = max(1, int((call._tool_deadline_at - asyncio.get_running_loop().time()) * 1000))
+        result, is_error = await custom_tool.execute_http_tool(
+            tool, {}, idempotency_key=call._tool_idempotency_key,
+            deadline_ms=remaining, return_error=True,
+        )
+        await call.result_callback(
+            result, properties=FunctionCallResultProperties(is_error=is_error) if is_error else None,
+        )
+
+    timeout = 0.005 if first == "deadline" else 1
+    execution = owner.start(handler, params, timeout)
+    await owner.finish()
+
+    assert len(sent) == expected_attempts
+    assert {call["headers"]["Idempotency-Key"] for call in sent} == {"run-9:call-7"}
+    assert all(int(call["headers"]["X-Tool-Deadline-Ms"]) > 0 for call in sent)
+    if expected_attempts == 2:
+        assert int(sent[1]["headers"]["X-Tool-Deadline-Ms"]) < int(sent[0]["headers"]["X-Tool-Deadline-Ms"])
+    assert records[0]["status"] == expected_status
+    if first == "200":
+        assert execution.result == {"status": "saved", "retryable": True}
+    if expected_status == "failed":
+        assert execution.properties.is_error is True
+        assert set(execution.result) >= {"status", "retryable", "error"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["timeout", "exception"])
+async def test_executor_failures_are_typed_and_recorded_failed(failure):
+    records = []
+    engine = SimpleNamespace(_workflow_run_id="run", record_tool_result=records.append)
+    owner = ToolExecutionOwner(engine, SimpleNamespace(visit_id="visit"))
+    params = SimpleNamespace(
+        function_name="broken", tool_call_id=failure, arguments={}, result_callback=None,
+    )
+
+    async def handler(call):
+        if failure == "timeout":
+            await asyncio.sleep(0.05)
+        raise ValueError("private detail")
+
+    execution = owner.start(handler, params, 0.001 if failure == "timeout" else 1)
+    await owner.finish()
+    assert execution.result == {
+        "status": "unknown" if failure == "timeout" else "error",
+        "retryable": False,
+        "error": "tool_timeout" if failure == "timeout" else "tool_internal_error",
+    }
+    assert execution.properties.is_error is True
+    assert records[0]["status"] == "failed"
 
 
 @pytest.mark.asyncio

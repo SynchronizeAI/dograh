@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import random
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -92,34 +93,48 @@ class ToolExecutionOwner:
             execution.result = result
             execution.properties = properties
             execution.received_result = properties is None or properties.is_final
-            if execution.received_result and execution.messages:
-                execution.messages.stop()
 
         owned_params = copy.copy(params)
         owned_params.result_callback = capture
-        status = "completed"
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_secs
+        owned_params._tool_deadline_at = deadline
+        owned_params._tool_idempotency_key = (
+            f"{self._engine._workflow_run_id}:{params.tool_call_id}"
+        )
+
+        def fail(status: str, error: str) -> None:
+            execution.result = {"status": status, "retryable": False, "error": error}
+            execution.properties = FunctionCallResultProperties(is_error=True)
+            execution.received_result = True
+
         try:
-            async with asyncio.timeout(timeout_secs):
-                await handler(owned_params)
-            if not execution.received_result:
-                status = "failed"
-                execution.result = {
-                    "status": "error",
-                    "error": "Tool returned without a result",
-                }
-        except TimeoutError:
-            status = "timeout"
-            execution.result = {"status": "error", "error": "Tool execution timed out"}
+            for attempt in range(2):
+                execution.received_result = False
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    fail("unknown", "tool_timeout")
+                    break
+                try:
+                    async with asyncio.timeout(remaining):
+                        await handler(owned_params)
+                except TimeoutError:
+                    fail("unknown", "tool_timeout")
+                    break
+                if not execution.received_result:
+                    fail("error", "missing_tool_result")
+                if not (attempt == 0 and execution.properties and execution.properties.is_error and
+                        isinstance(execution.result, dict) and execution.result.get("retryable") is True):
+                    break
+                delay = random.uniform(0.05, 0.15)
+                if deadline - loop.time() <= delay + 0.05:
+                    break
+                await asyncio.sleep(delay)
         except asyncio.CancelledError:
-            status = "cancelled"
-            execution.result = {
-                "status": "error",
-                "error": "Tool execution was cancelled",
-            }
+            fail("unknown", "tool_cancelled")
             raise
         except Exception as exc:  # noqa: BLE001 - isolate failures of arbitrary tool handlers
-            status = "failed"
-            execution.result = {"status": "error", "error": str(exc)}
+            fail("error", "tool_internal_error")
             logger.exception(
                 "Tool {} [{}] failed", params.function_name, params.tool_call_id
             )
@@ -127,6 +142,7 @@ class ToolExecutionOwner:
             if execution.messages:
                 execution.messages.stop()
             self._pending.discard(params.tool_call_id)
+            status = "failed" if execution.properties and execution.properties.is_error else "completed"
             record = {
                 "visit_id": self._agent.visit_id,
                 "tool_call_id": params.tool_call_id,

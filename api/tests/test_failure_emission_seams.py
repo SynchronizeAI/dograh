@@ -56,8 +56,10 @@ async def test_custom_tool_http_error_is_classified_and_reported_as_error():
 
     assert result == {
         "status": "error",
+        "retryable": False,
+        "error": "http_request_rejected",
         "status_code": 401,
-        "data": {"error": "Unauthorized"},
+        "detail": "Unauthorized",
     }
     assert captured[0].source.value == "tool"
     assert captured[0].type == ErrorType.CONFIG_ERROR

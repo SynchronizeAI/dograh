@@ -68,8 +68,8 @@ async def test_session_start_passes_auth_header_to_real_server():
             assert session.available is True
             names = sorted(s.name for s in session.function_schemas())
             assert names == ["mcp__secure_mcp__add", "mcp__secure_mcp__echo"]
-            result = await session.call("mcp__secure_mcp__echo", {"text": "hi"})
-            assert "echo:hi" in result
+            result, is_error, _ = await session.call("mcp__secure_mcp__echo", {"text": "hi"})
+            assert "echo:hi" in result and not is_error
         finally:
             await session.close()
 
@@ -114,8 +114,8 @@ async def test_session_start_lists_and_calls_real_server():
             schemas = session.function_schemas()
             names = sorted(s.name for s in schemas)
             assert names == ["mcp__acme_mcp__add", "mcp__acme_mcp__echo"]
-            result = await session.call("mcp__acme_mcp__echo", {"text": "hi"})
-            assert "echo:hi" in result
+            result, is_error, _ = await session.call("mcp__acme_mcp__echo", {"text": "hi"})
+            assert "echo:hi" in result and not is_error
         finally:
             await session.close()
 

@@ -38,6 +38,7 @@ from api.services.workflow.tools.custom_tool import (
     execute_http_tool,
     tool_to_function_schema,
 )
+import api.services.workflow.tools.custom_tool as custom_tool_module
 from api.tests.pipecat_test_utils import stub_agent_runtime
 from api.utils.template_renderer import render_url_template
 from pipecat.tests import MockLLMService, run_test
@@ -52,6 +53,12 @@ class MockToolModel:
     description: str
     category: str
     definition: dict[str, Any]
+
+
+@pytest.fixture(autouse=True)
+def reset_custom_tool_client():
+    custom_tool_module._http_clients.clear()
+    custom_tool_module._http_client_locks.clear()
 
 
 def test_empty_resolver_credential_uuid_is_ignored():
@@ -522,7 +529,7 @@ class TestExecuteHttpTool:
             }
             assert isinstance(call_kwargs["json"]["booking"], dict)
             assert isinstance(call_kwargs["json"]["booking"]["attendee"], dict)
-            assert result["status"] == "success"
+            assert result == {"bookingId": "booking-123"}
 
     @pytest.mark.asyncio
     async def test_post_request_injects_preset_parameters(self):
@@ -684,8 +691,9 @@ class TestExecuteHttpTool:
 
         result = await execute_http_tool(tool, {"name": "John"}, call_context_vars={})
 
-        assert result["status"] == "error"
-        assert "phone_number" in result["error"]
+        assert result == {
+            "status": "invalid", "retryable": False, "error": "invalid_preset"
+        }
 
     @pytest.mark.asyncio
     async def test_get_request_sends_query_params(self):
@@ -726,7 +734,7 @@ class TestExecuteHttpTool:
             assert call_kwargs["json"] is None
             assert call_kwargs["params"] == arguments
 
-            assert result["status"] == "success"
+            assert result == {"users": []}
 
     @pytest.mark.asyncio
     async def test_get_request_serializes_object_and_array_query_params(self):
@@ -772,7 +780,7 @@ class TestExecuteHttpTool:
                 "metadata": '{"campaign": "spring"}',
                 "tags": '["a", "b"]',
             }
-            assert result["status"] == "success"
+            assert result == {"users": []}
 
     @pytest.mark.asyncio
     async def test_get_request_without_arguments_preserves_url_query_params(self):
@@ -809,7 +817,7 @@ class TestExecuteHttpTool:
             assert call_kwargs["method"] == "GET"
             assert call_kwargs["url"].endswith("?tenant=abc")
             assert call_kwargs["params"] is None
-            assert result["status"] == "success"
+            assert result == {"users": []}
 
     @pytest.mark.asyncio
     async def test_delete_request_sends_query_params(self):
@@ -881,8 +889,47 @@ class TestExecuteHttpTool:
 
             result = await execute_http_tool(tool, {})
 
-            assert result["status"] == "error"
-            assert "timed out" in result["error"]
+            assert result == {
+                "status": "unknown", "retryable": True, "error": "tool_timeout"
+            }
+
+    @pytest.mark.asyncio
+    async def test_http_200_body_is_unchanged_and_has_retry_headers(self):
+        tool = MockToolModel("id", "Save", "Save", "http_api", {
+            "config": {"method": "POST", "url": "https://example.com"}
+        })
+        client = AsyncMock()
+        response = Mock(status_code=200, text='{"status":"saved"}')
+        response.json.return_value = {"status": "saved"}
+        client.request.return_value = response
+        with patch("api.services.workflow.tools.custom_tool.httpx.AsyncClient") as factory:
+            factory.return_value.__aenter__.return_value = client
+            result = await execute_http_tool(
+                tool, {}, idempotency_key="run-1:call-1", deadline_ms=800,
+            )
+        assert result == {"status": "saved"}
+        sent = client.request.call_args.kwargs
+        assert sent["headers"]["Idempotency-Key"] == "run-1:call-1"
+        assert sent["headers"]["X-Tool-Deadline-Ms"] == "800"
+
+    @pytest.mark.asyncio
+    async def test_http_503_is_typed_and_preserves_spoken(self):
+        tool = MockToolModel("id", "Book", "Book", "http_api", {
+            "config": {"method": "POST", "url": "https://example.com"}
+        })
+        client = AsyncMock()
+        response = Mock(status_code=503, text="busy")
+        response.json.return_value = {"retryable": True, "spoken": "Please wait."}
+        client.request.return_value = response
+        with patch("api.services.workflow.tools.custom_tool.httpx.AsyncClient") as factory:
+            factory.return_value.__aenter__.return_value = client
+            result, is_error = await execute_http_tool(tool, {}, return_error=True)
+        assert result == {
+            "status": "unknown", "retryable": True,
+            "error": "upstream_unavailable", "status_code": 503,
+            "spoken": "Please wait.",
+        }
+        assert is_error is True
 
     @pytest.mark.asyncio
     async def test_request_includes_custom_headers(self):
@@ -1031,7 +1078,7 @@ class TestExecuteHttpTool:
 
     @pytest.mark.asyncio
     async def test_http_error_response_is_reported_as_an_error(self):
-        """A 4xx reaches the agent as status error, with the code and body."""
+        """A 4xx reaches the agent as one typed tool error."""
         tool = MockToolModel(
             tool_uuid="test-uuid-error",
             name="Book Slot",
@@ -1049,7 +1096,7 @@ class TestExecuteHttpTool:
         ) as mock_client_class:
             mock_client = AsyncMock()
             mock_response = Mock()
-            mock_response.status_code = 400
+            mock_response.status_code = 422
             mock_response.text = '{"detail": "slot taken"}'
             mock_response.json.return_value = {"detail": "slot taken"}
             mock_client.request.return_value = mock_response
@@ -1057,9 +1104,11 @@ class TestExecuteHttpTool:
 
             result = await execute_http_tool(tool, {"slot": "10:00"})
 
-        assert result["status"] == "error"
-        assert result["status_code"] == 400
-        assert result["data"] == {"detail": "slot taken"}
+        assert result == {
+            "status": "invalid", "retryable": False,
+            "error": "invalid_tool_request", "status_code": 422,
+            "detail": "slot taken",
+        }
 
     @pytest.mark.asyncio
     async def test_form_body_format_sends_form_encoded_fields(self):
@@ -1247,7 +1296,7 @@ class TestExecuteHttpTool:
         assert call_kwargs["json"] is None
         assert call_kwargs["data"] is None
         assert call_kwargs["params"] == {"id": "42"}
-        assert result["status"] == "success"
+        assert result == {"ok": True}
 
 
 class TestCoerceParameterValue:
@@ -1748,6 +1797,23 @@ class TestCustomToolManagerUnit:
             assert "param1" in schema.required
 
     @pytest.mark.asyncio
+    async def test_credential_is_cached_for_the_call_run(self):
+        from api.services.workflow.pipecat_engine_custom_tools import CustomToolManager
+
+        engine = SimpleNamespace(active_agent=None)
+        manager = CustomToolManager(engine)
+        credential = Mock(name="token", credential_type="bearer_token", credential_data={"token": "x"})
+        tool = SimpleNamespace(definition={"config": {"credential_uuid": "cred"}})
+        with patch(
+            "api.services.workflow.pipecat_engine_custom_tools.db_client.get_credential_by_uuid",
+            new_callable=AsyncMock,
+            return_value=credential,
+        ) as lookup:
+            assert await manager._credential_headers(tool, 7) == {"Authorization": "Bearer x"}
+            assert await manager._credential_headers(tool, 7) == {"Authorization": "Bearer x"}
+        lookup.assert_awaited_once_with("cred", 7)
+
+    @pytest.mark.asyncio
     async def test_register_handlers_creates_working_handler(self):
         """Test that register_handlers creates handlers that can execute tools."""
         from api.services.workflow.pipecat_engine_custom_tools import CustomToolManager
@@ -1833,7 +1899,7 @@ class TestCustomToolManagerUnit:
             mock_execute.return_value = {
                 "status": "success",
                 "data": {"response": "ok"},
-            }
+            }, False
 
             await handler(mock_params)
 
@@ -1893,7 +1959,7 @@ class TestCustomToolManagerUnit:
             patch(
                 "api.services.workflow.pipecat_engine_custom_tools.execute_http_tool",
                 new_callable=AsyncMock,
-                return_value=http_result,
+                return_value=(http_result, False),
             ) as execute_http,
         ):
             await handler(params)
@@ -2875,7 +2941,7 @@ class TestUrlPathParameters:
                 call_context_vars={"host": "tenant.example.com"},
             )
 
-            assert result["status"] == "success"
+            assert result == {}
             assert mock_client.request.call_args.kwargs["url"] == (
                 "https://tenant.example.com/v1/data"
             )
@@ -2905,8 +2971,9 @@ class TestUrlPathParameters:
                 call_context_vars={"host": "127.0.0.1"},
             )
 
-        assert result["status"] == "error"
-        assert "public IP" in result["error"]
+        assert result == {
+            "status": "invalid", "retryable": False, "error": "invalid_tool_url"
+        }
         mock_client_class.assert_not_called()
 
     import pytest
@@ -2940,6 +3007,7 @@ class TestUrlPathParameters:
                 method="GET",
                 url="https://api.com/users/123",
                 headers={},
+                timeout=5.0,
                 json=None,
                 data=None,
                 params={"userId": "123"},
@@ -2973,6 +3041,7 @@ class TestUrlPathParameters:
                 method="PUT",
                 url="https://api.apaleo.com/booking/v1/reservations/AWAEYPKI-1/actions/cancel",
                 headers={},
+                timeout=5.0,
                 json={"reservationId": "AWAEYPKI-1"},
                 data=None,
                 params=None,
@@ -3072,6 +3141,7 @@ class TestUrlPathParameters:
                 method="DELETE",
                 url="https://api.com/users/123",
                 headers={},
+                timeout=5.0,
                 json=None,
                 data=None,
                 params={"userId": "123"},

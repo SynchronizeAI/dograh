@@ -39,6 +39,7 @@ from api.services.workflow.tools.custom_tool import (
     execute_http_tool,
     tool_to_function_schema,
 )
+from api.utils.credential_auth import build_auth_header
 from api.services.workflow.tools.transfer_resolver import (
     TransferResolutionError,
     resolve_transfer_config,
@@ -112,6 +113,22 @@ class CustomToolManager:
     def __init__(self, engine: "PipecatEngine", agent=None) -> None:
         self._engine = engine
         self._agent = agent or engine.active_agent
+        cache = getattr(engine, "_tool_credential_cache", None)
+        self._credential_cache = engine._tool_credential_cache = cache if isinstance(cache, dict) else {}
+
+    async def _credential_headers(self, tool: Any, organization_id: int | None):
+        credential_uuid = (tool.definition or {}).get("config", {}).get("credential_uuid")
+        if not credential_uuid or not organization_id:
+            return None
+        key = organization_id, credential_uuid
+        if key not in self._credential_cache:
+            try:
+                credential = await db_client.get_credential_by_uuid(credential_uuid, organization_id)
+            except Exception:
+                logger.exception("Custom tool credential lookup failed")
+                credential = None
+            self._credential_cache[key] = build_auth_header(credential) if credential else {}
+        return self._credential_cache[key]
 
     async def _play_tool_message(
         self, definition: dict, *, append_to_context: bool = False
@@ -424,21 +441,38 @@ class CustomToolManager:
                     and workflow_run.mode == WorkflowRunMode.TEXTCHAT.value
                 ):
                     result = mock_response
+                    is_error = False
                 else:
-                    result = await execute_http_tool(
+                    organization_id = await self.get_organization_id()
+                    credential_headers = await self._credential_headers(tool, organization_id)
+                    now = asyncio.get_running_loop().time()
+                    deadline_at = getattr(function_call_params, "_tool_deadline_at", None)
+                    if not isinstance(deadline_at, (int, float)):
+                        deadline_at = now + 5
+                    remaining = max(1, int((deadline_at - now) * 1000))
+                    idempotency_key = getattr(function_call_params, "_tool_idempotency_key", None)
+                    result, is_error = await execute_http_tool(
                         tool=tool,
                         arguments=function_call_params.arguments,
                         call_context_vars=self._engine._call_context_vars,
                         gathered_context_vars=self._engine._gathered_context,
-                        organization_id=await self.get_organization_id(),
+                        organization_id=organization_id,
+                        credential_headers_override=credential_headers,
+                        idempotency_key=idempotency_key if isinstance(idempotency_key, str) else None,
+                        deadline_ms=remaining,
+                        return_error=True,
                     )
 
-                await function_call_params.result_callback(result)
+                if is_error:
+                    await function_call_params.result_callback(result, properties=FunctionCallResultProperties(is_error=True))
+                else:
+                    await function_call_params.result_callback(result)
 
             except Exception as e:
                 logger.error(f"HTTP tool '{function_name}' execution failed: {e}")
                 await function_call_params.result_callback(
-                    {"status": "error", "error": str(e)}
+                    {"status": "error", "retryable": False, "error": "tool_internal_error"},
+                    properties=FunctionCallResultProperties(is_error=True),
                 )
 
         return http_tool_handler
@@ -454,14 +488,23 @@ class CustomToolManager:
             logger.info(f"MCP Tool EXECUTED: {function_name}")
             logger.info(f"Arguments: {function_call_params.arguments}")
             try:
-                result = await session.call(
+                result, is_error, structured = await session.call(
                     function_name, function_call_params.arguments or {}
                 )
-                await function_call_params.result_callback(result)
+                body = result
+                if is_error:
+                    body = {"status": "error", "retryable": False, "error": "mcp_tool_error"}
+                    if isinstance(structured, dict) and isinstance(structured.get("spoken"), str):
+                        body["spoken"] = structured["spoken"]
+                if is_error:
+                    await function_call_params.result_callback(body, properties=FunctionCallResultProperties(is_error=True))
+                else:
+                    await function_call_params.result_callback(body)
             except Exception as e:
                 logger.error(f"MCP tool '{function_name}' failed: {e}")
                 await function_call_params.result_callback(
-                    {"status": "error", "error": str(e)}
+                    {"status": "unknown", "retryable": False, "error": "mcp_unavailable"},
+                    properties=FunctionCallResultProperties(is_error=True),
                 )
 
         return mcp_tool_handler

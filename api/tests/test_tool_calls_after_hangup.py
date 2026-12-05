@@ -318,7 +318,12 @@ async def test_tool_timeout_is_bounded_and_recorded_after_hangup(running_engine)
     await asyncio.gather(task, return_exceptions=True)
     await asyncio.wait_for(engine.active_agent.finish_tool_calls(), 1)
     result = engine._gathered_context["tool_results"][0]
-    assert result["status"] == "timeout"
+    assert result["status"] == "failed"
+    assert result["result"] == {
+        "status": "unknown",
+        "retryable": False,
+        "error": "tool_timeout",
+    }
     p.result_callback.assert_not_awaited()
 
 

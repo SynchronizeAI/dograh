@@ -317,7 +317,11 @@ class CallEventRecorder:
             self._emit(ev.BOT_SPEAKING_STOP)
         elif isinstance(frame, InterruptionFrame):
             self._interruptions += 1
-            self._emit(ev.INTERRUPTION, detail={"decision": self._turn_start_decision})
+            decision = self._turn_start_decision
+            if decision is None:
+                self._emit(ev.INTERRUPTION)
+            else:
+                self._emit(ev.INTERRUPTION, detail={"decision": decision})
 
     def _seen(self, frame) -> bool:
         """True when this frame was already accounted for."""
@@ -391,13 +395,10 @@ class CallEventRecorder:
         self._turn_start_decision = (
             decision.copy() if isinstance(decision, dict) else None
         )
-        self._emit(
-            ev.USER_TURN_STARTED,
-            detail={
-                "strategy": _class_name(strategy),
-                "decision": self._turn_start_decision,
-            },
-        )
+        detail = {"strategy": _class_name(strategy)}
+        if self._turn_start_decision is not None:
+            detail["decision"] = self._turn_start_decision
+        self._emit(ev.USER_TURN_STARTED, detail=detail)
 
     @_never_raises
     def on_user_turn_stopped(self, strategy: Any, message: Any = None) -> None:

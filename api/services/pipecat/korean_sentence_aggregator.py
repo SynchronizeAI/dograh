@@ -1,5 +1,9 @@
 """Preserve Korean punctuation clusters with minimal boundary lookahead."""
 
+from pipecat.utils.string import (
+    SENTENCE_ENDING_PUNCTUATION,
+    match_endofsentence,
+)
 from pipecat.utils.text.base_text_aggregator import Aggregation, TextType
 from pipecat.utils.text.simple_text_aggregator import SimpleTextAggregator
 
@@ -9,8 +13,9 @@ _CLUSTER_CONTINUATION = _TERMINAL_PUNCTUATION | _CLOSING_DELIMITERS
 
 
 class KoreanSentenceAggregator(SimpleTextAggregator):
-    def __init__(self, **kwargs):
+    def __init__(self, *, release_early: bool = False, **kwargs):
         super().__init__(**kwargs)
+        self._release_early = release_early
         self._chunk_tail = ""
 
     async def aggregate(self, text: str):
@@ -34,10 +39,7 @@ class KoreanSentenceAggregator(SimpleTextAggregator):
     ):
         boundary_start = _pending_korean_boundary(self._text)
         if boundary_start is not None:
-            if (
-                self._chunk_tail
-                and self._chunk_tail[0] in _CLUSTER_CONTINUATION
-            ) or (
+            if (self._chunk_tail and self._chunk_tail[0] in _CLUSTER_CONTINUATION) or (
                 self._text.endswith("..") and not self._text.endswith("...")
             ):
                 return None
@@ -50,6 +52,19 @@ class KoreanSentenceAggregator(SimpleTextAggregator):
             await self.reset()
             self._text = remainder
             return Aggregation(text=sentence, type=TextType.SENTENCE)
+        if self._release_early:
+            boundary = self._text.rstrip("".join(_CLOSING_DELIMITERS))
+            if boundary and boundary[-1] in SENTENCE_ENDING_PUNCTUATION:
+                if self._chunk_tail and self._chunk_tail[0] in (
+                    SENTENCE_ENDING_PUNCTUATION | _CLOSING_DELIMITERS
+                ):
+                    return None
+                if match_endofsentence(
+                    self._text + self._chunk_tail + " next", language=self.language
+                ) == len(self._text.rstrip()):
+                    sentence = self._text.strip()
+                    await self.reset()
+                    return Aggregation(text=sentence, type=TextType.SENTENCE)
         return await super()._check_sentence_with_lookahead(
             char, protected_end=protected_end
         )

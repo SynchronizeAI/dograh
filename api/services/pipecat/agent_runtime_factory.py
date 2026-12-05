@@ -358,10 +358,18 @@ class AgentRuntimeFactory:
             return
 
         callbacks = self._callbacks_factory(runtime.visit_id)
+        tts_service = getattr(runtime.tts, "primary", runtime.tts)
+        sentence_release_enabled = getattr(
+            getattr(runtime.user_config, "tts", None), "sentence_release_enabled", False
+        )
         generation_callbacks = AgentGenerationProcessor(
             generation_started_callback=callbacks.generation_started,
             llm_text_frame_callback=callbacks.llm_text_frame,
             fixed_line_tools=runtime.fixed_line_tools,
+            sentence_release_enabled=sentence_release_enabled,
+            sentence_release_language=getattr(
+                tts_service, "text_aggregation_language", None
+            ),
         )
         pipeline = build_agent_generation_pipeline(
             runtime.llm,

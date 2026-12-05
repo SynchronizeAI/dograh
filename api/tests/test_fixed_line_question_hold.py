@@ -321,6 +321,24 @@ SENTENCES = [
 
 class TestGenerationStage:
     @pytest.mark.asyncio
+    async def test_sentence_release_opt_in_keeps_fixed_line_question_held(self):
+        stage = AgentGenerationProcessor(
+            fixed_line_tools=lambda: {"collect_info"},
+            sentence_release_enabled=True,
+            sentence_release_language="en",
+        )
+        frames = [
+            LLMFullResponseStartFrame(),
+            LLMTextFrame(QUESTION),
+            _picks_collect_info(FunctionCallsFromLLMInfoFrame),
+            LLMFullResponseEndFrame(),
+        ]
+
+        down, _ = await run_test(stage, frames_to_send=frames)
+
+        assert [f.text for f in down if isinstance(f, AggregatedTextFrame)] == []
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("statement, question", SENTENCES)
     @pytest.mark.parametrize(
         "frame_type", [FunctionCallsFromLLMInfoFrame, FunctionCallsStartedFrame]

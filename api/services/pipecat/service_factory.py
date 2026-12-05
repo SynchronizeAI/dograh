@@ -1587,7 +1587,10 @@ def create_tts_service(
     speech_language = getattr(user_config.tts, "language", None) or getattr(
         getattr(user_config, "stt", None), "language", None
     )
-    _enable_korean_sentence_aggregation(primary, speech_language)
+    sentence_release_enabled = getattr(
+        user_config.tts, "sentence_release_enabled", False
+    )
+    _enable_sentence_aggregation(primary, speech_language, sentence_release_enabled)
     policy = getattr(user_config, "tts_fallback", None)
     if policy is None or not policy.rules:
         return primary
@@ -1601,7 +1604,7 @@ def create_tts_service(
             tts_cache_enabled=tts_cache_enabled,
             register_campaign_errors=False,
         )
-        _enable_korean_sentence_aggregation(backup, speech_language)
+        _enable_sentence_aggregation(backup, speech_language, sentence_release_enabled)
     except Exception as exc:  # noqa: BLE001 - preserve primary when optional backup setup fails
         logger.warning(
             f"TTS fallback backup could not be constructed ({type(exc).__name__}); "
@@ -1611,9 +1614,17 @@ def create_tts_service(
     return FallbackTTSService(primary, backup)
 
 
-def _enable_korean_sentence_aggregation(service, language: str | None) -> None:
-    if language and language.lower().startswith("ko"):
-        service._text_aggregator = KoreanSentenceAggregator(language=language)
+def _enable_sentence_aggregation(
+    service, language: str | None, release_early: bool = False
+) -> None:
+    if release_early or (language and language.lower().startswith("ko")):
+        aggregation_language = language or service._text_aggregator.language
+        service._text_aggregator = KoreanSentenceAggregator(
+            language=aggregation_language, release_early=release_early
+        )
+
+
+_enable_korean_sentence_aggregation = _enable_sentence_aggregation
 
 
 def _migrate_deprecated_google_model(model: str) -> str:

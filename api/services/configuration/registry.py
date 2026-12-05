@@ -265,6 +265,7 @@ class BaseChatLLMConfiguration(BaseLLMConfiguration):
 
 class BaseTTSConfiguration(BaseServiceConfiguration):
     model: str
+    sentence_release_enabled: bool = False
 
 
 class BaseSTTConfiguration(BaseServiceConfiguration):
@@ -1353,6 +1354,7 @@ class DeepgramTTSConfiguration(BaseServiceConfiguration):
             "allow_custom_input": True,
         },
     )
+    sentence_release_enabled: bool = False
 
     @model_validator(mode="before")
     @classmethod
@@ -1508,6 +1510,7 @@ class ElevenlabsTTSConfiguration(BaseServiceConfiguration):
             "regional compliance."
         ),
     )
+    sentence_release_enabled: bool = False
 
 
 @register_tts(provider=GOOGLE_PROVIDER)
@@ -1965,6 +1968,7 @@ class XAITTSConfiguration(BaseServiceConfiguration):
         description="BCP-47 language code for synthesis (e.g. 'en', 'fr', 'de'), or 'auto' for automatic language detection.",
         json_schema_extra={"allow_custom_input": True},
     )
+    sentence_release_enabled: bool = False
 
     @computed_field
     @property

@@ -323,20 +323,14 @@ class RealtimeFeedbackObserver(BaseObserver):
             cascade_output and stage in {"llm_request", "tts_first_audio"}
         ):
             await self.log_turn_stage(stage)
-        if (
-            not cascade_output
-            and isinstance(frame, frames.LLMTextFrame)
-            and frame.text.strip()
-        ):
+        if isinstance(frame, frames.LLMTextFrame) and frame.text.strip():
             self._remember_llm_first_token()
         if isinstance(frame, BotStartedSpeakingFrame):
             await self._commit_llm_first_token()
-        if not cascade_output and (
-            isinstance(frame, TTSSpeakFrame)
-            or (
-                isinstance(frame, frames.AggregatedTextFrame) and frame.will_be_spoken
-            )
+        if isinstance(frame, TTSSpeakFrame) or (
+            isinstance(frame, frames.AggregatedTextFrame) and frame.will_be_spoken
         ):
+            await self._commit_llm_first_token()
             await self.log_turn_stage("first_sentence_complete")
             await self.log_turn_stage("tts_request")
 

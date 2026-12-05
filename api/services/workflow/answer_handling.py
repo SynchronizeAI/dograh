@@ -1,6 +1,7 @@
 """Engine actions for the answer supervisor; no pipeline policy in Pipecat."""
 
 import asyncio
+from asyncio import wait_for
 from copy import deepcopy
 from typing import TYPE_CHECKING
 
@@ -9,7 +10,7 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 
 from api.enums import AnswerAction
 from api.schemas.answer_supervisor import AnswerMessage
-from api.services.pipecat.speech_playback import PlaybackOutcome, SpeechPlayback
+from api.services.pipecat.speech_playback import PlaybackOutcome
 
 if TYPE_CHECKING:
     from api.services.workflow.pipecat_engine import PipecatEngine
@@ -26,6 +27,7 @@ ANSWER_TERMINAL_REASONS = (
 )
 
 OPENING_FIRST_AUDIO_SECONDS = 5  # then the playback's own deadline bounds it
+OPENING_TALKOVER_RETRIES = 2
 
 
 def opening_notice_unplayed(context: dict | None) -> bool:
@@ -103,43 +105,59 @@ async def _speak_screening(engine: "PipecatEngine", supervisor) -> bool:
         await asyncio.gather(playback, human, return_exceptions=True)
 
 
-async def _play_opening(
-    engine, supervisor, *, provisional: bool, context=None
-) -> SpeechPlayback | None:
+async def _play_opening(engine, supervisor, *, provisional, context=None, replay=False):
     """Play the opening (it carries the AI and recording notice); when it is not
     heard, play the configured recording (no TTS); when that fails too, end the call."""
     speech = None
     heard = False
+    talkover_state = 0
     try:
-        # The deadline below starts after this request returns, once agent
-        # readiness and any recorded-greeting fetch have completed.
-        result = await engine.queue_node_opening(
-            node_id=engine.active_agent.workflow.start_node_id,
-            previous_node_id=None,
-            generate_if_no_greeting=True,
-            wait_for_playback=False,
-            mute_user=False,
-            opening_context=context,
-            fallback_on_greeting_failure=False,
-        )
-        if speech := result.playback:
-            async with asyncio.timeout(OPENING_FIRST_AUDIO_SECONDS):
-                await speech.first_output.wait()
-            await speech.wait()
-        heard = (
-            result.action in ("greeting", "llm")
-            and speech is not None
-            and (
-                speech.outcome is PlaybackOutcome.PLAYED
-                or (speech.outcome is PlaybackOutcome.INTERRUPTED and speech.has_output)
+        for attempt in range(OPENING_TALKOVER_RETRIES + 1):
+            result = await engine.queue_node_opening(
+                node_id=engine.active_agent.workflow.start_node_id,
+                previous_node_id=None,
+                generate_if_no_greeting=True,
+                wait_for_playback=False,
+                mute_user=False,
+                opening_context=context,
+                fallback_on_greeting_failure=False,
             )
-        )
+            if speech := result.playback:
+                await wait_for(speech.first_output.wait(), OPENING_FIRST_AUDIO_SECONDS)
+                await speech.wait()
+            heard = (
+                result.action in ("greeting", "llm")
+                and speech
+                and speech.outcome
+                in (PlaybackOutcome.PLAYED, PlaybackOutcome.INTERRUPTED)
+                and (speech.outcome is PlaybackOutcome.PLAYED or speech.has_output)
+            )
+            if heard or not (
+                replay
+                and speech is not None
+                and speech.outcome is PlaybackOutcome.INTERRUPTED
+                and not speech.has_output
+                and engine.greeting.awaiting_turn
+            ):
+                break
+            if attempt < OPENING_TALKOVER_RETRIES:
+                try:
+                    async with asyncio.timeout(
+                        supervisor.config.human_utterance_max_ms / 1000
+                    ):
+                        talkover_state |= await engine.greeting.wait_for_turn()
+                except TimeoutError:
+                    talkover_state = 2
+                    break
+            else:
+                talkover_state = 2
     except TimeoutError:
         logger.warning("Supervised opening was not audible in time")
     except Exception as error:  # noqa: BLE001
         logger.warning("Supervised opening failed ({})", type(error).__name__)
     notice = "played"
     if not heard:
+        talkover_state = 2 if talkover_state == 1 else talkover_state
         notice = "failed"
         fixed = supervisor.config.opening_notice.model_copy(update={"text": ""})
         fallback_safe = True
@@ -164,10 +182,10 @@ async def _play_opening(
         await engine.end_call_with_reason(
             "opening_notice_failed", abort_immediately=True
         )
-        return None
+        return None, talkover_state
     if provisional:
         supervisor.opening_finished()
-    return speech if heard else None
+    return (speech if heard else None), talkover_state
 
 
 async def _handle_answer(engine: "PipecatEngine", supervisor) -> AnswerAction | None:
@@ -201,18 +219,31 @@ async def _handle_answer(engine: "PipecatEngine", supervisor) -> AnswerAction | 
                 continue
             if opening is not None:
                 # Wait for completion or interruption before changing playback.
-                speech = await opening
+                speech, talkover_state = await opening
                 if engine.is_call_disposed():
                     return  # an unheard opening ended the call; keep its disposition
             if verdict.action == AnswerAction.RELEASE:
                 if opening is None:
-                    speech = await _play_opening(engine, supervisor, provisional=False)
-                interrupted = (
-                    speech is not None and speech.outcome is PlaybackOutcome.INTERRUPTED
+                    replay = (
+                        not (engine._is_realtime or screening)
+                        and engine._call_context_vars.get("direction") != "inbound"
+                        and getattr(supervisor, "config", None) is not None
+                        and supervisor.config.listening_window_ms
+                        and verdict.reason == "caller_turn"
+                        and verdict.diagnostics.get("turn_index") == 1
+                        and len(verdict.diagnostics.get("transcript", "").split()) > 1
+                    )
+                    speech, talkover_state = await _play_opening(
+                        engine, supervisor, provisional=False, replay=replay
+                    )
+                interrupted = talkover_state == 1 or (
+                    talkover_state != 2
+                    and speech is not None
+                    and speech.outcome is PlaybackOutcome.INTERRUPTED
                 )
                 # Only cascade greetings install the temporary turn strategy.
                 # Realtime caller turns are already committed before the verdict.
-                if interrupted and not engine._is_realtime:
+                if interrupted and not engine._is_realtime and talkover_state != 1:
                     interrupted = await engine.greeting.wait_for_turn()
                 if not await engine.wait_for_generation_ready():
                     return
@@ -222,9 +253,10 @@ async def _handle_answer(engine: "PipecatEngine", supervisor) -> AnswerAction | 
                         "answer_message_failed", abort_immediately=True
                     )
                     return
-                if not engine._is_realtime and engine.greeting.awaiting_turn:
-                    interrupted = await engine.greeting.wait_for_turn()
-                interrupted = interrupted or engine.greeting.has_completed_turn
+                if talkover_state != 2:
+                    if not engine._is_realtime and engine.greeting.awaiting_turn:
+                        interrupted = await engine.greeting.wait_for_turn()
+                    interrupted = interrupted or engine.greeting.has_completed_turn
                 supervisor.release()
                 engine.call_monitor.activate(waiting_for_user=True)
                 # A pickup after screening is a new human turn. If an opening

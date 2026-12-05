@@ -573,7 +573,7 @@ async def execute_http_tool(
         code = response.status_code
         result = {
             "status": "invalid" if code == 422 else "unknown" if code >= 500 else "error",
-            "retryable": code in (502, 504) or code == 503 and data.get("retryable") is True,
+            "retryable": data.get("retryable") is True,
             "error": "invalid_tool_request" if code == 422 else "upstream_unavailable" if code >= 500 else "http_request_rejected",
             "status_code": code,
         }
@@ -595,7 +595,7 @@ async def execute_http_tool(
             organization_id=organization_id,
             tool_name=tool.name,
         )
-        return finish({"status": "unknown", "retryable": True, "error": "tool_timeout"}, True)
+        return finish({"status": "unknown", "retryable": isinstance(e, (httpx.ConnectTimeout, httpx.PoolTimeout)), "error": "tool_timeout"}, True)
     except httpx.RequestError as e:
         log_failure(
             classify_exception(

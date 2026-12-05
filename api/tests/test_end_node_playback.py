@@ -26,6 +26,7 @@ from pipecat.utils.enums import EndTaskReason
 from api.services.pipecat.agent_bridge import AgentBridgeProcessor
 from api.services.pipecat.speech_playback import PlaybackOutcome
 from api.services.workflow.pipecat_engine import PipecatEngine
+from api.services.workflow.tool_execution import ToolExecution, ToolExecutionOwner
 from api.services.workflow.text_chat_runner import (
     _ResponseWindowState,
     _TextChatCaptureProcessor,
@@ -63,7 +64,13 @@ def engine(three_node_workflow_no_variable_extraction):
 async def transition_to_end(engine):
     transition = await engine._create_transition_func("move_to_end_call", "end")
     result = AsyncMock()
-    await transition(SimpleNamespace(arguments={}, result_callback=result))
+    await transition(SimpleNamespace(
+        function_name="move_to_end_call",
+        tool_call_id="end-call",
+        arguments={},
+        context=LLMContext(),
+        result_callback=result,
+    ))
     assert result.await_args.args == ({"status": "done"},)
     return result.await_args.kwargs["properties"].on_context_updated
 
@@ -77,7 +84,13 @@ async def test_transition_from_inactive_node_is_rejected(engine):
     )
     result = AsyncMock()
 
-    await transition(SimpleNamespace(arguments={}, result_callback=result))
+    await transition(SimpleNamespace(
+        function_name="stale_transition",
+        tool_call_id="stale-transition",
+        arguments={},
+        context=LLMContext(),
+        result_callback=result,
+    ))
 
     engine._perform_variable_extraction_if_needed.assert_not_awaited()
     engine.set_node.assert_not_awaited()
@@ -109,7 +122,13 @@ async def test_recorded_transition_wait_requires_context_text(
     )
     result = AsyncMock()
 
-    await transition(SimpleNamespace(arguments={}, result_callback=result))
+    await transition(SimpleNamespace(
+        function_name="move_to_agent",
+        tool_call_id="move-to-agent",
+        arguments={},
+        context=LLMContext(),
+        result_callback=result,
+    ))
 
     assert result.await_args.kwargs["properties"].run_llm is expected_run_llm
 
@@ -195,17 +214,24 @@ async def test_late_tool_result_updates_context_without_generation(engine):
     runtime = engine.active_agent
     engine._closing_pending = True
     result_callback = AsyncMock()
-    execution = SimpleNamespace(
+    execution = ToolExecution(
         task=asyncio.create_task(asyncio.sleep(0)),
         result={"saved": True},
-        properties=None,
         delivered=False,
     )
-    runtime._tool_execution_owner = SimpleNamespace(get=lambda _tool_call_id: execution)
+    owner = ToolExecutionOwner(engine, runtime)
+    owner._executions["late-tool"] = execution
+    runtime._tool_execution_owner = owner
     tool = runtime.bind_tool(engine, AsyncMock())
 
     await tool(
-        SimpleNamespace(tool_call_id="late-tool", result_callback=result_callback)
+        SimpleNamespace(
+            function_name="save_booking",
+            tool_call_id="late-tool",
+            arguments={},
+            context=LLMContext(),
+            result_callback=result_callback,
+        )
     )
 
     result_callback.assert_awaited_once_with(
@@ -383,7 +409,13 @@ async def respond(engine, text, *, play=False):
 async def call_end_transition(engine):
     transition = await engine._create_transition_func("move_to_end_call", "end")
     result = AsyncMock()
-    await transition(SimpleNamespace(arguments={}, result_callback=result))
+    await transition(SimpleNamespace(
+        function_name="move_to_end_call",
+        tool_call_id="end-call",
+        arguments={},
+        context=LLMContext(),
+        result_callback=result,
+    ))
     properties = result.await_args.kwargs["properties"]
     return properties.run_llm, asyncio.create_task(properties.on_context_updated())
 

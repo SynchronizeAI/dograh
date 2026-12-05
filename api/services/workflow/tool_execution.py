@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from api.services.workflow.pipecat_engine import PipecatEngine
 
 DEFAULT_TOOL_TIMEOUT_SECONDS = 10.0
+MAX_TOOL_ROUNDS_PER_TURN = 4
 
 
 @dataclass
@@ -28,6 +29,7 @@ class ToolExecution:
     received_result: bool = False
     delivered: bool = False
     messages: ToolMessageSession | None = None
+    result_callback: Any = None
 
 
 class ToolExecutionOwner:
@@ -43,9 +45,43 @@ class ToolExecutionOwner:
         self._executions: dict[str, ToolExecution] = {}
         self._pending: set[str] = set()
         self._message_owner: str | None = None
+        self._tool_rounds, self._tools_before_limit = 0, None
+
+    def start_round(self, context: Any) -> bool:
+        self._tool_rounds += 1
+        if self._tool_rounds == MAX_TOOL_ROUNDS_PER_TURN + 1:
+            self._tools_before_limit = context.tools
+            context.set_tools([])
+        return self._tool_rounds <= MAX_TOOL_ROUNDS_PER_TURN
+
+    def reset_rounds(self, context: Any) -> None:
+        if self._tools_before_limit is not None:
+            context.set_tools(self._tools_before_limit)
+        self._tool_rounds, self._tools_before_limit = 0, None
 
     def get(self, tool_call_id: str) -> ToolExecution | None:
         return self._executions.get(tool_call_id)
+
+    def set_result_callback(self, execution: ToolExecution, callback: Any) -> None:
+        execution.result_callback = callback
+
+    async def deliver(self, execution: ToolExecution) -> None:
+        if (
+            execution.delivered
+            or execution.result_callback is None
+            or not self._engine.agent_can_act(self._agent)
+        ):
+            return
+        execution.delivered = True
+        if getattr(self._engine, "_closing_pending", False):
+            execution.properties = execution.properties or FunctionCallResultProperties()
+            execution.properties.run_llm = False
+        if execution.properties is None:
+            await execution.result_callback(execution.result)
+        else:
+            await execution.result_callback(
+                execution.result, properties=execution.properties
+            )
 
     def start(
         self,
@@ -53,6 +89,7 @@ class ToolExecutionOwner:
         params: FunctionCallParams,
         timeout_secs: float | None,
         messages: ToolMessages | None = None,
+        rejection: dict[str, Any] | None = None,
     ) -> ToolExecution:
         existing = self.get(params.tool_call_id)
         if existing is not None:
@@ -72,7 +109,8 @@ class ToolExecutionOwner:
             execution.messages.start()
         execution.task = asyncio.create_task(
             self._execute(
-                execution, handler, params, timeout_secs or DEFAULT_TOOL_TIMEOUT_SECONDS
+                execution, handler, params, timeout_secs or DEFAULT_TOOL_TIMEOUT_SECONDS,
+                rejection,
             ),
             name=f"tool:{self._agent.visit_id}:{params.tool_call_id}",
         )
@@ -84,6 +122,7 @@ class ToolExecutionOwner:
         handler: FunctionCallHandler,
         params: FunctionCallParams,
         timeout_secs: float,
+        rejection: dict[str, Any] | None,
     ) -> None:
         async def capture(
             result: Any, *, properties: FunctionCallResultProperties | None = None
@@ -109,7 +148,9 @@ class ToolExecutionOwner:
             execution.received_result = True
 
         try:
-            for attempt in range(2):
+            if rejection:
+                execution.result, execution.properties = rejection, FunctionCallResultProperties(is_error=True)
+            for attempt in (range(2) if not rejection else ()):
                 execution.received_result = False
                 remaining = deadline - loop.time()
                 if remaining <= 0:
@@ -160,6 +201,7 @@ class ToolExecutionOwner:
                 self._engine._workflow_run_id,
                 self._agent.visit_id,
             )
+            await self.deliver(execution)
 
     def stop_messages(self) -> None:
         """Retire speech without cancelling accepted tool side effects."""

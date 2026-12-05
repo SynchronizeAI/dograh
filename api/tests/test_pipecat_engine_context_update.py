@@ -179,9 +179,13 @@ class TestContextUpdateBeforeNextCompletion:
         engine.queue_text_message = AsyncMock(return_value=True)
         callback = AsyncMock()
         task = asyncio.create_task(
-            transition(
-                SimpleNamespace(arguments={}, result_callback=callback)
-            )
+            transition(SimpleNamespace(
+                function_name="transition",
+                tool_call_id="transition-call",
+                arguments={},
+                context=engine.context,
+                result_callback=callback,
+            ))
         )
         try:
             await asyncio.wait_for(extraction_started.wait(), 1)
@@ -267,11 +271,19 @@ class TestContextUpdateBeforeNextCompletion:
         callbacks = [AsyncMock(), AsyncMock()]
         tasks = [
             asyncio.create_task(
-                transition(
-                    SimpleNamespace(arguments={}, result_callback=callback)
-                )
+                transition(SimpleNamespace(
+                    function_name=name,
+                    tool_call_id=f"{name}-call",
+                    arguments={},
+                    context=engine.context,
+                    result_callback=callback,
+                ))
             )
-            for transition, callback in zip(transitions, callbacks)
+            for transition, callback, name in zip(
+                transitions,
+                callbacks,
+                ("first_transition", "second_transition"),
+            )
         ]
         speech_count_before_release = None
         try:

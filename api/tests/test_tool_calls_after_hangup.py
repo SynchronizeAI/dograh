@@ -9,7 +9,9 @@ import httpx
 import pytest
 import pytest_asyncio
 from pipecat.clocks.system_clock import SystemClock
-from pipecat.frames.frames import FunctionCallResultProperties
+from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
+from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
+from pipecat.frames.frames import FunctionCallResultFrame, FunctionCallResultProperties
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameProcessorSetup
 from pipecat.services.llm_service import FunctionCallFromLLM, FunctionCallParams
@@ -173,6 +175,258 @@ async def test_mixed_batch_waits_for_save_before_transition_and_records_it(
     assert [r["function_name"] for r in engine._gathered_context["tool_results"]] == [
         "save_booking"
     ]
+
+
+@pytest.mark.asyncio
+async def test_failed_sibling_prevents_transition_and_returns_typed_not_run(running_engine):
+    engine, llm = running_engine
+    ended = AsyncMock()
+    frames = asyncio.Queue()
+
+    async def save(p):
+        await p.result_callback(
+            {"status": "unknown", "retryable": False, "error": "tool_timeout"},
+            properties=FunctionCallResultProperties(is_error=True),
+        )
+
+    async def broadcast(frame_cls, **kwargs):
+        if frame_cls is FunctionCallResultFrame:
+            frames.put_nowait(kwargs)
+
+    llm.broadcast_frame = broadcast
+    llm.register_function("save_booking", engine.active_agent.bind_tool(engine, save))
+    llm.register_function(
+        "end_call", engine.active_agent.bind_tool(engine, ended, is_node_transition=True),
+        is_node_transition=True,
+    )
+    await llm.run_function_calls([
+        FunctionCallFromLLM(context=engine.context, function_name="save_booking",
+                            tool_call_id="save-1", arguments={}),
+        FunctionCallFromLLM(context=engine.context, function_name="end_call",
+                            tool_call_id="end-1", arguments={}),
+    ])
+    results = [await frames.get(), await frames.get()]
+
+    ended.assert_not_awaited()
+    end_result = next(result for result in results if result["function_name"] == "end_call")
+    assert end_result["result"] == {
+        "status": "not_run",
+        "retryable": True,
+        "error": "same_response_tool_failed",
+        "detail": "A tool in this response failed; the call was not ended",
+    }
+    assert end_result["properties"].is_error is True
+    assert end_result["properties"].run_llm is True
+    assert engine._call_disposed is False
+    await engine.finish_tool_calls()
+
+
+@pytest.mark.asyncio
+async def test_native_tool_arguments_are_validated_before_handler(running_engine):
+    engine, llm = running_engine
+    called = []
+    frames = asyncio.Queue()
+    engine.context.set_tools(ToolsSchema([FunctionSchema(
+        "save_booking", "save", {
+            "slot": {"type": "string", "enum": ["10:00"]},
+            "count": {"type": "integer"},
+        }, ["slot"]
+    )]))
+
+    async def save(p):
+        called.append(p.arguments)
+        await p.result_callback({"saved": True})
+
+    async def broadcast(frame_cls, **kwargs):
+        if frame_cls is FunctionCallResultFrame:
+            frames.put_nowait(kwargs)
+
+    llm.broadcast_frame = broadcast
+    llm.register_function("save_booking", engine.active_agent.bind_tool(engine, save))
+    await llm.run_function_calls([FunctionCallFromLLM(
+        context=engine.context, function_name="save_booking", tool_call_id="bad-args",
+        arguments={"slot": "tomorrow"},
+    )])
+    invalid = await frames.get()
+
+    assert called == []
+    assert invalid["result"]["status"] == "invalid"
+    assert invalid["result"]["error"] == "invalid_arguments"
+    assert invalid["properties"].is_error is True
+    await llm.run_function_calls([FunctionCallFromLLM(
+        context=engine.context, function_name="save_booking", tool_call_id="numeric-string",
+        arguments={"slot": "10:00", "count": "3", "extra": True},
+    )])
+    await frames.get()
+    assert called == [{"slot": "10:00", "count": "3", "extra": True}]
+
+
+@pytest.mark.asyncio
+async def test_tool_round_cap_disables_tools_and_resets_on_next_turn(running_engine):
+    engine, llm = running_engine
+    tools = ToolsSchema([FunctionSchema("lookup", "lookup", {}, [])])
+    engine.context.set_tools(tools)
+    results, calls = asyncio.Queue(), []
+
+    async def lookup(p):
+        calls.append(p.tool_call_id)
+        await p.result_callback({"ok": True})
+
+    async def broadcast(frame_cls, **kwargs):
+        if frame_cls is FunctionCallResultFrame:
+            results.put_nowait(kwargs)
+
+    llm.broadcast_frame = broadcast
+    llm.register_function("lookup", engine.active_agent.bind_tool(engine, lookup))
+
+    async def invoke(call_id):
+        await llm.run_function_calls([FunctionCallFromLLM(
+            context=engine.context, function_name="lookup", tool_call_id=call_id, arguments={}
+        )])
+        return await results.get()
+
+    for round_number in range(1, 5):
+        assert (await invoke(f"round-{round_number}"))["result"] == {"ok": True}
+    capped = await invoke("round-5")
+    assert capped["result"]["error"] == "tool_step_limit"
+    assert len(calls) == 4
+    assert not isinstance(engine.context.tools, ToolsSchema)
+
+    await engine._interrupt_tool_waiting_speech()
+    assert engine.context.tools is tools
+    assert (await invoke("next-turn"))["result"] == {"ok": True}
+    assert len(calls) == 5
+
+
+@pytest.mark.asyncio
+async def test_owner_deadline_wins_pipecat_timer_with_controlled_clock(
+    running_engine, monkeypatch
+):
+    import api.services.workflow.tool_execution as execution_module
+    import pipecat.services.llm_service as llm_module
+
+    engine, llm = running_engine
+    result, owner_started, framework_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    framework_cancelled = asyncio.Event()
+    frames = []
+
+    class Clock:
+        now = 0.0
+        timeouts = []
+        sleepers = []
+
+        class Timeout:
+            def __init__(self, clock, delay):
+                self.clock, self.deadline = clock, clock.now + delay
+                self.task, self.expired = None, False
+                clock.timeouts.append(self)
+
+            async def __aenter__(self):
+                self.task = asyncio.current_task()
+                owner_started.set()
+
+            async def __aexit__(self, kind, exc, tb):
+                if self.expired and kind is asyncio.CancelledError:
+                    raise TimeoutError
+
+        def timeout(self, delay):
+            return self.Timeout(self, delay)
+
+        async def sleep(self, delay):
+            future = asyncio.get_running_loop().create_future()
+            self.sleepers.append((self.now + delay, future))
+            framework_started.set()
+            try:
+                await future
+            except asyncio.CancelledError:
+                framework_cancelled.set()
+                raise
+
+        def advance(self, to):
+            self.now = to
+            for timeout in self.timeouts:
+                if timeout.deadline <= to and timeout.task is not None:
+                    timeout.expired = True
+                    timeout.task.cancel()
+            for deadline, future in self.sleepers:
+                if deadline <= to and not future.done():
+                    future.set_result(None)
+
+    class AsyncProxy:
+        def __init__(self, **overrides):
+            self.overrides = overrides
+
+        def __getattr__(self, name):
+            return self.overrides.get(name, getattr(asyncio, name))
+
+    clock = Clock()
+    monkeypatch.setattr(execution_module, "asyncio", AsyncProxy(timeout=clock.timeout))
+    monkeypatch.setattr(llm_module, "asyncio", AsyncProxy(sleep=clock.sleep))
+
+    async def hanging(p):
+        await asyncio.Event().wait()
+
+    async def broadcast(frame_cls, **kwargs):
+        if frame_cls is FunctionCallResultFrame:
+            frames.append(kwargs)
+            result.set()
+
+    llm.broadcast_frame = broadcast
+    llm.register_function(
+        "slow", engine.active_agent.bind_tool(engine, hanging, timeout_secs=0.05),
+        timeout_secs=0.05,
+    )
+    await llm.run_function_calls([FunctionCallFromLLM(
+        context=engine.context, function_name="slow", tool_call_id="deadline", arguments={}
+    )])
+    await owner_started.wait()
+    await framework_started.wait()
+    assert llm._functions["slow"].timeout_secs == pytest.approx(0.05)
+    clock.advance(clock.timeouts[0].deadline)
+    await result.wait()
+    await framework_cancelled.wait()
+
+    assert frames[0]["result"] == {
+        "status": "unknown", "retryable": False, "error": "tool_timeout"
+    }
+    assert frames[0]["properties"].is_error is True
+    await engine.finish_tool_calls()
+
+
+@pytest.mark.asyncio
+async def test_repeated_tool_calls_preserve_registry_timeout(running_engine):
+    engine, llm = running_engine
+    results = asyncio.Queue()
+
+    async def slow_but_successful(p):
+        await asyncio.sleep(0.03)
+        await p.result_callback({"ok": True})
+
+    async def broadcast(frame_cls, **kwargs):
+        if frame_cls is FunctionCallResultFrame:
+            results.put_nowait(kwargs)
+
+    llm.broadcast_frame = broadcast
+    llm.register_function(
+        "slow",
+        engine.active_agent.bind_tool(engine, slow_but_successful, timeout_secs=0.01),
+        timeout_secs=0.08,
+    )
+    registry_item = llm._functions["slow"]
+
+    for index in range(3):
+        await llm.run_function_calls([FunctionCallFromLLM(
+            context=engine.context,
+            function_name="slow",
+            tool_call_id=f"repeat-{index}",
+            arguments={},
+        )])
+        result = await asyncio.wait_for(results.get(), 1)
+        assert result["result"] == {"ok": True}
+        assert llm._functions["slow"] is registry_item
+        assert registry_item.timeout_secs == pytest.approx(0.08)
+
+    await engine.finish_tool_calls()
 
 
 @pytest.mark.asyncio

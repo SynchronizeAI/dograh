@@ -11,6 +11,7 @@ from pipecat.frames.frames import (
     LLMTextFrame,
     SpeechBoundaryFrame,
 )
+from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameProcessor
 from pydantic import TypeAdapter, ValidationError
 
@@ -42,6 +43,8 @@ class Harness:
         self.llm = FrameProcessor()
         self.agent = SimpleNamespace(visit_id="visit-1", llm=self.llm)
         self.active = True
+        self.context = LLMContext()
+        self._closing_pending = False
         self.speech_playback = SpeechPlaybackTracker()
         self.speech_playback.observe_responses(self.llm)
         self._bot_is_speaking = False
@@ -100,7 +103,11 @@ class Harness:
             await params.result_callback({"name": name})
 
         params = SimpleNamespace(
-            tool_call_id=name, function_name=name, arguments={}, result_callback=None
+            tool_call_id=name,
+            function_name=name,
+            arguments={},
+            context=self.context,
+            result_callback=None,
         )
         execution = self.owner.start(handler, params, timeout, messages)
         return execution, release
@@ -257,6 +264,7 @@ async def test_barge_in_stops_waiting_lines_but_keeps_tool_result(harness):
         tool_call_id="slow",
         function_name="slow",
         arguments={},
+        context=LLMContext(),
         result_callback=result_callback,
     )
     bound = agent.bind_tool(harness, slow_tool, messages=plan("Checking.", [20]))
@@ -290,6 +298,8 @@ async def test_user_start_interrupts_only_the_tool_waiting_output():
 
     speech = SimpleNamespace(interrupt_on_user_speech=True, done=False)
     engine = SimpleNamespace(
+        active_agent=SimpleNamespace(_tool_execution_owner=None),
+        context=LLMContext(),
         speech_playback=SimpleNamespace(pending={"waiting": speech}),
         _transport_output=Output(),
     )

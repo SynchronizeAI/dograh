@@ -185,7 +185,13 @@ async def test_transition_skips_text_without_muting_and_updates_next_node(
         "collect_info", "agent", transition_speech="Let me ask a few questions."
     )
     result_callback = AsyncMock()
-    await transition(SimpleNamespace(arguments={}, result_callback=result_callback))
+    await transition(SimpleNamespace(
+        function_name="collect_info",
+        tool_call_id="collect-info",
+        arguments={},
+        context=engine.context,
+        result_callback=result_callback,
+    ))
 
     task.queue_frame.assert_not_awaited()
     assert sent_events(service, "session.instructions.append") == []
@@ -530,7 +536,13 @@ async def test_end_node_keeps_live_open_until_last_audio_reaches_caller(
             socket.goodbye_requested = True
             callbacks.append(asyncio.create_task(properties.on_context_updated()))
 
-        await transition(SimpleNamespace(arguments={}, result_callback=result_callback))
+        await transition(SimpleNamespace(
+            function_name="move_to_end_call",
+            tool_call_id="end-call",
+            arguments={},
+            context=engine.context,
+            result_callback=result_callback,
+        ))
 
     try:
         with patch(

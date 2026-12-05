@@ -27,12 +27,14 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import wraps
 from typing import TYPE_CHECKING, Any
 
+from jsonschema import Draft202012Validator
 from loguru import logger
+from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.frames.frames import (
     Frame,
     FunctionCallResultProperties as CallProps,
@@ -61,6 +63,47 @@ if TYPE_CHECKING:
 # the call carries on without it: a stuck provider connection must not hold a
 # live caller.
 AGENT_RETIRE_TIMEOUT_SECONDS = 10.0
+
+
+def _validation_rules(schema: dict[str, Any]) -> dict[str, Any]:
+    rules = {key: schema[key] for key in ("type", "enum", "required") if key in schema}
+    if "properties" in schema:
+        rules["properties"] = {key: _validation_rules(value) for key, value in schema["properties"].items()}
+    if "items" in schema:
+        rules["items"] = _validation_rules(schema["items"])
+    return rules
+
+
+def _invalid_arguments(context: Any, name: str, arguments: Any) -> str | None:
+    tools = context.tools
+    if not isinstance(tools, ToolsSchema):
+        return None
+    advertised = next(
+        (
+            tool.to_default_dict()["parameters"]
+            for tool in tools.standard_tools
+            if tool.name == name
+        ),
+        None,
+    )
+    if advertised is None:
+        return None
+    schema = _validation_rules(advertised)
+    if not isinstance(arguments, Mapping):
+        return "Arguments must be an object"
+    values = dict(arguments)
+    for key, spec in schema["properties"].items():
+        value, kind = values.get(key), spec.get("type")
+        if kind not in ("integer", "number") or not isinstance(value, str):
+            continue
+        try:
+            number = float(value)
+            if kind == "number" or number.is_integer():
+                values[key] = number if kind == "number" else int(number)
+        except ValueError:
+            pass
+    errors = list(Draft202012Validator(schema).iter_errors(values))
+    return "; ".join(e.message for e in errors[:2])[:200] or None
 
 
 def new_visit_id() -> str:
@@ -151,7 +194,18 @@ class AgentRuntime:
 
         @wraps(handler)
         async def bound(params: FunctionCallParams) -> None:
-            tool_call_id = getattr(params, "tool_call_id", "")
+            tool_call_id = params.tool_call_id
+            if is_node_transition and (detail := _invalid_arguments(
+                params.context,
+                params.function_name,
+                params.arguments,
+            )):
+                await params.result_callback(
+                    {"status": "invalid", "retryable": False,
+                     "error": "invalid_arguments", "detail": detail},
+                    properties=CallProps(is_error=True),
+                )
+                return
             siblings = self._transition_siblings.pop(tool_call_id, None)
             if is_node_transition and siblings:
                 tasks = [
@@ -161,7 +215,33 @@ class AgentRuntime:
                     is not None
                     and execution.task is not None
                 ]
-                await asyncio.shield(asyncio.gather(*tasks, return_exceptions=True))
+                if tasks:
+                    await asyncio.shield(
+                        asyncio.gather(*tasks, return_exceptions=True)
+                    )
+                failed = any(
+                    (execution := self._tool_execution_owner.get(s)) is not None
+                    and execution.task is not None
+                    and execution.task.done()
+                    and (
+                        bool(
+                            execution.properties
+                            and execution.properties.is_error
+                        )
+                        or (
+                            isinstance(execution.result, dict)
+                            and execution.result.get("status") in {"error", "unknown"}
+                        )
+                    )
+                    for s in siblings
+                )
+                if failed:
+                    await params.result_callback(
+                        {"status": "not_run", "retryable": True, "error": "same_response_tool_failed",
+                         "detail": "A tool in this response failed; the call was not ended"},
+                        properties=CallProps(is_error=True, run_llm=True),
+                    )
+                    return
             if not is_node_transition:
                 execution = self._tool_execution_owner.get(tool_call_id)
                 if execution is None and can_accept():
@@ -169,31 +249,23 @@ class AgentRuntime:
                         handler, params, timeout_secs, messages
                     )
                 if execution is not None:
+                    self._tool_execution_owner.set_result_callback(
+                        execution, params.result_callback
+                    )
                     await asyncio.shield(execution.task)
-                    if not execution.delivered and engine.agent_can_act(self):
-                        execution.delivered = True
-                        if getattr(engine, "_closing_pending", False):
-                            execution.properties = execution.properties or CallProps()
-                            execution.properties.run_llm = False
-                        if execution.properties is None:
-                            await params.result_callback(execution.result)
-                        else:
-                            await params.result_callback(
-                                execution.result, properties=execution.properties
-                            )
+                    await self._tool_execution_owner.deliver(execution)
                     return
             if not engine.agent_can_act(self):
                 logger.info(
                     "Skipping inactive tool {} [{}] (visit={})",
-                    getattr(params, "function_name", "unknown"),
-                    getattr(params, "tool_call_id", "unknown"),
+                    params.function_name,
+                    params.tool_call_id,
                     self.visit_id,
                 )
-                if hasattr(params, "result_callback"):
-                    await params.result_callback(
-                        {"status": "skipped", "reason": "agent_inactive"},
-                        properties=CallProps(run_llm=False),
-                    )
+                await params.result_callback(
+                    {"status": "skipped", "reason": "agent_inactive"},
+                    properties=CallProps(run_llm=False),
+                )
                 return
             task = asyncio.current_task()
             self.tool_tasks.add(task)
@@ -222,7 +294,8 @@ class AgentRuntime:
         ):
             for item in runner_items:
                 item.run_llm = False
-        accepted: set[str] = set()
+        round_allowed: bool | None = None
+        accepted: set[str] = {item.tool_call_id for item in runner_items if item.error}
         transitions: list[str] = []
         for item in runner_items:
             if item.error:
@@ -236,6 +309,8 @@ class AgentRuntime:
             if is_node_transition:
                 transitions.append(item.tool_call_id)
                 continue
+            if round_allowed is None:
+                round_allowed = self._tool_execution_owner.start_round(item.context)
             params = FunctionCallParams(
                 function_name=item.function_name,
                 tool_call_id=item.tool_call_id,
@@ -243,18 +318,23 @@ class AgentRuntime:
                 context=item.context,
                 llm=llm,
                 pipeline_worker=llm.pipeline_worker,
-                # The owner installs its result capture before invoking the handler.
                 result_callback=None,  # type: ignore[arg-type]
                 app_resources=llm.pipeline_worker.app_resources,
                 worker_runner=llm.pipeline_worker.worker_runner,
             )
+            validation_error = _invalid_arguments(item.context, item.function_name, item.arguments)
+            rejection = ({"status": "invalid", "retryable": False, "error": "invalid_arguments",
+                          "detail": validation_error} if validation_error else
+                         {"status": "error", "retryable": False, "error": "tool_step_limit",
+                          "detail": "No more tool calls this turn; tell the caller what is known and offer a next step"}
+                         if not round_allowed else None)
+            effective_timeout = item.registry_item.timeout_secs or timeout_secs or llm._function_call_timeout_secs
             self._tool_execution_owner.start(
                 handler,
                 params,
-                item.registry_item.timeout_secs
-                or timeout_secs
-                or llm._function_call_timeout_secs,
+                effective_timeout,
                 messages,
+                rejection=rejection,
             )
             accepted.add(item.tool_call_id)
 

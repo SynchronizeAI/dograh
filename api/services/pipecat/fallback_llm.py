@@ -339,6 +339,8 @@ class FallbackLLMProcessor(LLMService):
         ) or isinstance(frame, AssistantImageRawFrame):
             self._choose(attempt)
         if isinstance(frame, MetricsFrame):
+            if any(isinstance(data, TTFATMetricsData) for data in frame.data):
+                self._choose(attempt)
             # Include the backup's wait, but exclude speculative lead time once
             # the turn is committed. Non-speculative races keep their origin.
             metrics_started = (

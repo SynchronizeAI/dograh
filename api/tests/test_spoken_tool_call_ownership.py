@@ -37,7 +37,8 @@ harness = fallback.harness
 @pytest.mark.parametrize(
     ("first", "expected_attempts", "expected_status"),
     [("503", 2, "completed"), ("connect", 2, "completed"),
-     ("422", 1, "failed"), ("500", 1, "failed"), ("200", 1, "completed"),
+     ("422", 1, "failed"), ("500", 1, "failed"), ("502", 1, "failed"),
+     ("504", 1, "failed"), ("200", 1, "completed"),
      ("deadline", 1, "failed")],
 )
 async def test_http_retry_policy_and_run_record(

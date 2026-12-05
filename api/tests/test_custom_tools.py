@@ -890,8 +890,43 @@ class TestExecuteHttpTool:
             result = await execute_http_tool(tool, {})
 
             assert result == {
-                "status": "unknown", "retryable": True, "error": "tool_timeout"
+                "status": "unknown", "retryable": False, "error": "tool_timeout"
             }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("error", "retryable"),
+        [(httpx.ConnectTimeout("connect"), True), (httpx.PoolTimeout("pool"), True),
+         (httpx.ReadTimeout("read"), False), (httpx.WriteTimeout("write"), False)],
+    )
+    async def test_timeout_is_retryable_only_when_the_request_was_never_sent(self, error, retryable):
+        tool = MockToolModel("id", "Book", "Book", "http_api", {
+            "config": {"method": "POST", "url": "https://example.com"}
+        })
+        client = AsyncMock()
+        client.request.side_effect = error
+        with patch("api.services.workflow.tools.custom_tool.httpx.AsyncClient") as factory:
+            factory.return_value.__aenter__.return_value = client
+            result = await execute_http_tool(tool, {})
+        assert result == {"status": "unknown", "retryable": retryable, "error": "tool_timeout"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("status", "body", "retryable"), [
+        (502, {}, False), (504, {}, False), (503, {}, False),
+        (503, {"retryable": True}, True), (409, {"retryable": True}, True),
+    ])
+    async def test_http_failure_is_retryable_only_when_the_tool_says_so(self, status, body, retryable):
+        tool = MockToolModel("id", "Book", "Book", "http_api", {
+            "config": {"method": "POST", "url": "https://example.com"}
+        })
+        client = AsyncMock()
+        response = Mock(status_code=status, text="failed")
+        response.json.return_value = body
+        client.request.return_value = response
+        with patch("api.services.workflow.tools.custom_tool.httpx.AsyncClient") as factory:
+            factory.return_value.__aenter__.return_value = client
+            result = await execute_http_tool(tool, {})
+        assert result["retryable"] is retryable
 
     @pytest.mark.asyncio
     async def test_http_200_body_is_unchanged_and_has_retry_headers(self):

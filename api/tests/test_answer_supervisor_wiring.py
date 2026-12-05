@@ -3,9 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from pipecat.turns.user_mute import (
-    FunctionCallUserMuteStrategy,
-)
+from pipecat.turns.user_mute import CallbackUserMuteStrategy
 
 from api.services.pipecat.event_handlers import register_event_handlers
 from api.services.pipecat.pre_call_fetch import PreCallFetchResult
@@ -16,20 +14,20 @@ from api.services.workflow.pipecat_engine import PipecatEngine
 
 
 @pytest.mark.parametrize(
-    "realtime, enabled, expected",
+    "realtime, enabled",
     [
-        (False, False, FunctionCallUserMuteStrategy),
-        (False, True, FunctionCallUserMuteStrategy),
-        (True, False, FunctionCallUserMuteStrategy),
-        (True, True, FunctionCallUserMuteStrategy),
+        (False, False),
+        (False, True),
+        (True, False),
+        (True, True),
     ],
 )
-def test_initial_user_mute_never_discards_opening_caller_input(
-    realtime, enabled, expected
-):
+def test_tool_calls_do_not_mute_caller_input(realtime, enabled):
     engine = SimpleNamespace(should_mute_user=AsyncMock(), _is_realtime=realtime)
     supervisor = SimpleNamespace() if enabled else None
-    assert isinstance(_create_user_mute_strategies(engine, supervisor)[0], expected)
+    strategies = _create_user_mute_strategies(engine, supervisor)
+    assert len(strategies) == 1
+    assert isinstance(strategies[0], CallbackUserMuteStrategy)
 
 
 @pytest.mark.asyncio

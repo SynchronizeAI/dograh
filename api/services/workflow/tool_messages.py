@@ -10,6 +10,7 @@ from loguru import logger
 from pydantic import TypeAdapter, ValidationError
 
 from api.schemas.tool import ToolMessage, ToolMessages
+from api.services.pipecat.speech_playback import PlaybackOutcome
 
 if TYPE_CHECKING:
     from api.services.workflow.agent_runtime import AgentRuntime
@@ -74,6 +75,7 @@ class ToolMessageSession:
                 self.delayed_variants.setdefault(message.after_ms, []).append(message)
         self.stopped = False
         self.task: asyncio.Task | None = None
+        self._playback_watchers: set[asyncio.Task] = set()
 
     def start(self) -> None:
         self.task = asyncio.create_task(
@@ -83,8 +85,12 @@ class ToolMessageSession:
 
     def stop(self) -> None:
         self.stopped = True
-        if self.task and not self.task.done():
+        current = asyncio.current_task()
+        if self.task and self.task is not current and not self.task.done():
             self.task.cancel()
+        for task in tuple(self._playback_watchers):
+            if task is not current and not task.done():
+                task.cancel()
 
     def can_speak(self) -> bool:
         return not self.stopped and self.engine.agent_can_act(self.agent)
@@ -92,12 +98,27 @@ class ToolMessageSession:
     async def _speak(self, variants: ToolMessages):
         if not self.can_speak():
             return
-        await self.engine.queue_speech(
+        speech = await self.engine.queue_speech(
             **speech_source(random.choice(variants)),
-            mute_user=True,
+            mute_user=False,
+            interrupt_on_user_speech=True,
             origin_agent=self.agent,
             can_queue=self.can_speak,
         )
+        if speech.outcome is PlaybackOutcome.INTERRUPTED:
+            self.stop()
+        elif not speech.done:
+            watcher = asyncio.create_task(self._stop_on_barge_in(speech))
+            self._playback_watchers.add(watcher)
+            watcher.add_done_callback(self._playback_watchers.discard)
+
+    async def _stop_on_barge_in(self, speech) -> None:
+        try:
+            await speech.wait()
+        except asyncio.CancelledError:
+            return
+        if speech.outcome is PlaybackOutcome.INTERRUPTED:
+            self.stop()
 
     async def _run(self, started_at: float) -> None:
         try:

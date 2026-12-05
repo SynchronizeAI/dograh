@@ -107,7 +107,6 @@ from pipecat.processors.aggregators.llm_response_universal import (
 from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
 from pipecat.turns.user_mute import (
     CallbackUserMuteStrategy,
-    FunctionCallUserMuteStrategy,
 )
 from pipecat.turns.user_start import (
     ExternalUserTurnStartStrategy,
@@ -222,7 +221,6 @@ def _create_opening_input_gate(start_node, audio_buffer):
 
 def _create_user_mute_strategies(engine, answer_supervisor):
     strategies = [
-        FunctionCallUserMuteStrategy(),
         CallbackUserMuteStrategy(should_mute_callback=engine.should_mute_user),
     ]
     return strategies
@@ -1188,6 +1186,9 @@ async def _run_pipeline_impl(
     call_monitor_processor.max_call_duration_seconds = max_call_duration_seconds
     call_monitor_processor.bind_user(
         user_context_aggregator, idle_timeout=max_user_idle_timeout
+    )
+    user_context_aggregator.add_event_handler(
+        "on_user_turn_started", engine._interrupt_tool_waiting_speech
     )
 
     pipeline_metrics_aggregator = PipelineMetricsAggregator()

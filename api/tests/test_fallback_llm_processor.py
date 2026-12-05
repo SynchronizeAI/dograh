@@ -22,6 +22,7 @@ from loguru import logger
 from pipecat.clocks.system_clock import SystemClock
 from pipecat.frames.frames import (
     ErrorFrame,
+    FunctionCallFromLLM,
     FunctionCallsFromLLMInfoFrame,
     InterruptionFrame,
     LLMContextFrame,
@@ -594,6 +595,57 @@ async def test_live_turn_still_hedges_a_silent_primary(harness, monkeypatch):
     assert await generate(harness) == ["backup"]
     assert backup.started.is_set()
     assert harness.llm.fallback_metrics == {"started": 1, "won": 1}
+
+
+@pytest.mark.asyncio
+async def test_tool_start_metrics_commit_primary_before_delayed_tool_arguments(
+    harness, monkeypatch
+):
+    backup = Stream(asyncio.Event())
+    install_streams(harness, monkeypatch, Stream(), backup)
+    harness.llm._setup.enable_metrics = False
+    primary = harness.llm.primary
+    original_queue_frame = primary.queue_frame
+
+    async def tool_only(frame, *args, **kwargs):
+        if not isinstance(frame, LLMContextFrame):
+            return await original_queue_frame(frame, *args, **kwargs)
+        context = frame.context
+        await primary.push_frame(LLMFullResponseStartFrame())
+        await primary.push_frame(
+            MetricsFrame(
+                data=[
+                    TTFATMetricsData(
+                        processor="AnthropicLLMService",
+                        model=PRIMARY,
+                        ttfb=0.01,
+                        ttfat=0.02,
+                        thinking_time=0.01,
+                    )
+                ]
+            )
+        )
+        await asyncio.sleep(harness.llm._fallback_after_secs * 2)
+        call = FunctionCallFromLLM(
+            function_name="lookup",
+            tool_call_id="lookup-1",
+            arguments={},
+            context=context,
+        )
+        await primary.push_frame(
+            FunctionCallsFromLLMInfoFrame(function_calls=[call])
+        )
+        await primary.push_frame(LLMFullResponseEndFrame())
+
+    monkeypatch.setattr(primary, "queue_frame", tool_only)
+    await generate(harness)
+
+    assert not backup.started.is_set()
+    assert harness.llm.fallback_metrics == {"started": 0, "won": 0}
+    assert any(
+        isinstance(frame, FunctionCallsFromLLMInfoFrame)
+        for frame in harness.downstream.frames
+    )
 
 
 @pytest.mark.asyncio

@@ -23,6 +23,7 @@ from pipecat.frames.frames import (
     Frame,
     FunctionCallsFromLLMInfoFrame,
     FunctionCallsStartedFrame,
+    InterruptionFrame,
     LLMContextFrame,
     LLMContextSummaryRequestFrame,
     LLMFullResponseEndFrame,
@@ -81,6 +82,7 @@ class _Race:
     winner: _Attempt | None = None
     interrupted: bool = False
     superseded: bool = False
+    speculation_verdict: asyncio.Future[bool] | None = None
 
 
 _attempt: ContextVar[_Attempt | None] = ContextVar("fallback_attempt", default=None)
@@ -324,12 +326,15 @@ class FallbackLLMProcessor(LLMService):
             if race.winner is not None and race.winner is not attempt:
                 raise asyncio.CancelledError
             if self._speculation_gate.is_speculating:
-                # Speculative tools must wait for a committed transcript, just
-                # as on a standalone Pipecat service.
-                race.interrupted = True
-                self._emit(UserTurnResponseCancelFrame(), FrameDirection.UPSTREAM)
-                self._emit(UserTurnResponseCancelFrame(), FrameDirection.DOWNSTREAM)
-                race.changed.set()
+                # Stop at the child's boundary: nothing has reached its tool
+                # runner yet, and the turn frame can settle this wait urgently.
+                if (
+                    not race.speculation_verdict
+                    or not await race.speculation_verdict
+                    or race.interrupted
+                ):
+                    raise asyncio.CancelledError
+            if race.winner is not None and race.winner is not attempt:
                 raise asyncio.CancelledError
             self._choose(attempt)
             if race.winner is not attempt:
@@ -392,6 +397,14 @@ class FallbackLLMProcessor(LLMService):
             self._emit(frame, direction, attempt)
         attempt.buffered.clear()
         race.changed.set()
+
+    @staticmethod
+    def _resolve_speculation(race: _Race | None, committed: bool) -> None:
+        if race and race.speculation_verdict and not race.speculation_verdict.done():
+            if not committed:
+                race.interrupted = True
+            race.speculation_verdict.set_result(committed)
+            race.changed.set()
 
     def _rebase_metrics(self, race: _Race) -> None:
         if race.hedge_started is None:
@@ -501,6 +514,8 @@ class FallbackLLMProcessor(LLMService):
             # be by LLMService._begin_tool_response on a single service.
             service._discard_pending_node_transition_calls("new_context")
         race = _Race(speculative=is_speculative)
+        if self._speculation_gate.is_speculating:
+            race.speculation_verdict = asyncio.get_running_loop().create_future()
         # Speculation buys the primary time, not an earlier backup request.
         # A matching commit wakes this race and starts its no-output budget.
         if not self._speculation_gate.is_speculating:
@@ -594,6 +609,11 @@ class FallbackLLMProcessor(LLMService):
         # The wrapper owns the ordered data queue. Child direct-mode tasks are
         # cancelled in _generate's finally before an interruption is forwarded.
         await FrameProcessor.process_frame(self, frame, direction)
+        if direction == FrameDirection.DOWNSTREAM and isinstance(
+            frame, (InterruptionFrame, UserTurnResponseCancelFrame)
+        ):
+            self._resolve_speculation(self._active_race, False)
+            self._resolve_speculation(self._pending_speculative_race, False)
         if isinstance(frame, UserTurnResponseCancelFrame):
             # Match standalone LLMService: stop the withdrawn request as well
             # as dropping its buffered output. This also retires its hedge.
@@ -632,6 +652,7 @@ class FallbackLLMProcessor(LLMService):
         await self._flush_output()
         # A flush probe traverses this single ordered queue on all three legs;
         # it never splits into branches or gets deduplicated by frame ID.
+        committed_races = []
         if (
             isinstance(frame, UserStoppedSpeakingFrame)
             and direction == FrameDirection.DOWNSTREAM
@@ -642,5 +663,11 @@ class FallbackLLMProcessor(LLMService):
                     race.hedge_started = started
                     self._rebase_metrics(race)
                     race.changed.set()
+                if race is not None and all(
+                    current is not race for current in committed_races
+                ):
+                    committed_races.append(race)
             self._pending_speculative_race = None
         await LLMService.push_frame(self, frame, direction)
+        for race in committed_races:
+            self._resolve_speculation(race, True)

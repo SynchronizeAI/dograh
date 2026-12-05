@@ -2124,6 +2124,9 @@ def _omit_opt_in_default(schema: dict) -> None:
     schema.pop("default", None)
 
 
+_EAGER_END_OF_TURN_FIELD = Field(False, json_schema_extra=_omit_opt_in_default)
+
+
 def _deepgram_eager_field_schema(schema: dict) -> None:
     _omit_opt_in_default(schema)
     schema["visible_for_models"] = list(DEEPGRAM_FLUX_MODELS)
@@ -2543,6 +2546,7 @@ class AssemblyAISTTConfiguration(BaseSTTConfiguration):
             },
         },
     )
+    enable_eager_end_of_turn: bool = _EAGER_END_OF_TURN_FIELD
     max_turn_silence: int | None = Field(
         default=None,
         ge=50,
@@ -2596,6 +2600,7 @@ class SonioxSTTConfiguration(BaseSTTConfiguration):
             "instead of Dograh's local turn detection."
         ),
     )
+    enable_eager_end_of_turn: bool = _EAGER_END_OF_TURN_FIELD
     max_endpoint_delay_ms: int | None = Field(
         default=None,
         ge=500,

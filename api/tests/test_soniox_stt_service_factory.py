@@ -3,7 +3,10 @@ from unittest.mock import patch
 
 from pipecat.services.settings import NOT_GIVEN
 from pipecat.transcriptions.language import Language
-from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
+from pipecat.turns.user_turn_strategies import (
+    EagerUserTurnStrategies,
+    ExternalUserTurnStrategies,
+)
 from pydantic import TypeAdapter
 
 from api.schemas.ai_model_configuration import EffectiveAIModelConfiguration
@@ -19,6 +22,7 @@ from api.services.pipecat.fallback_stt import FallbackSTTService
 from api.services.pipecat.service_factory import (
     cascade_uses_external_turns,
     create_stt_service,
+    stt_uses_eager_end_of_turn,
     stt_uses_external_turns,
 )
 
@@ -48,7 +52,12 @@ def test_soniox_stt_configuration_exposes_defaults_and_languages():
     assert config.language == "multi"
     assert SONIOX_STT_MODELS == ("stt-rt-v5", "stt-rt-v6")
     assert config.enable_endpoint_detection is False
+    assert config.enable_eager_end_of_turn is False
     assert config.max_endpoint_delay_ms is None
+    eager_schema = SonioxSTTConfiguration.model_json_schema()["properties"][
+        "enable_eager_end_of_turn"
+    ]
+    assert "default" not in eager_schema
     assert "multi" in SONIOX_STT_LANGUAGES
     assert "hi" in SONIOX_STT_LANGUAGES
     assert language_schema["examples"] == list(SONIOX_STT_LANGUAGES)
@@ -120,6 +129,24 @@ def test_soniox_endpoint_detection_uses_soniox_turns():
     assert service._settings.model == "stt-rt-v6"
     assert service._settings.max_endpoint_delay_ms == 1500
     assert service._settings.language_hints == [Language.KO]
+
+
+def test_soniox_eager_turns_require_endpoint_detection_and_opt_in():
+    user_config = _soniox_config(
+        language="ko",
+        model="stt-rt-v6",
+        enable_endpoint_detection=True,
+        enable_eager_end_of_turn=True,
+    )
+
+    assert stt_uses_eager_end_of_turn(user_config)
+    service = create_stt_service(user_config, _audio_config())
+    strategies = service.service_metadata_frame().user_turn_strategies
+    assert isinstance(strategies, EagerUserTurnStrategies)
+    assert strategies.stop[0].match_policy.matches(
+        "안녕하세요 여러분", "안녕하세요여러분"
+    )
+    assert not stt_uses_eager_end_of_turn(_soniox_config(enable_eager_end_of_turn=True))
 
 
 def test_soniox_without_endpoint_detection_keeps_local_turns():

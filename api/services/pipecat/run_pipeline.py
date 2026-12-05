@@ -149,13 +149,13 @@ class _FallbackSmartTurnAnalyzer(LocalSmartTurnAnalyzerV3):
         return result
 
 
-def _eager_end_of_turn_enabled(user_config, is_realtime) -> bool:
-    """Decide once whether Flux eager end-of-turn is on for this call.
+def _eager_end_of_turn_enabled(config, rt, strategy=None) -> bool:
+    """Decide once whether eager end-of-turn is on for this call.
 
     The turn strategies and the answer supervisor's gate must agree, so both
     take this value rather than reading the STT settings themselves.
     """
-    return not is_realtime and stt_uses_eager_end_of_turn(user_config)
+    return not rt and stt_uses_eager_end_of_turn(config, strategy)
 
 
 def _create_answer_supervisor(
@@ -298,6 +298,7 @@ def _create_non_realtime_user_turn_strategies(
     *,
     uses_external_turns: bool,
     track_eager_user_turns: bool = False,
+    eager_match_policy=None,
 ):
     start = _create_non_realtime_user_turn_start_strategies(
         run_configs, uses_external_turns=uses_external_turns
@@ -306,7 +307,7 @@ def _create_non_realtime_user_turn_strategies(
         # Preserve the workflow's interruption policy (including min_words).
         # This Pipecat version's ExternalUserTurnStrategies.__post_init__
         # overwrites constructor-supplied start strategies.
-        strategies = EagerUserTurnStrategies()
+        strategies = EagerUserTurnStrategies(match_policy=eager_match_policy)
         strategies.start = start
         return strategies
     return UserTurnStrategies(
@@ -1071,7 +1072,8 @@ async def _run_pipeline_impl(
         correct_aggregation_callback=engine.create_aggregation_correction_callback(),
     )
 
-    eager_enabled = _eager_end_of_turn_enabled(user_config, is_realtime)
+    turn_strategy = run_configs.get("turn_stop_strategy", DEFAULT_TURN_STOP_STRATEGY)
+    eager_enabled = _eager_end_of_turn_enabled(user_config, is_realtime, turn_strategy)
     voicemail_config = run_configs.get("voicemail_detection", {})
     answer_supervisor = _create_answer_supervisor(
         voicemail_config,
@@ -1099,23 +1101,23 @@ async def _run_pipeline_impl(
     else:
         # Provider turn endings stay authoritative even when a word threshold
         # controls when the caller can interrupt.
-        turn_stop_strategy = run_configs.get(
-            "turn_stop_strategy", DEFAULT_TURN_STOP_STRATEGY
-        )
-        if turn_stop_strategy == "assemblyai" and not stt_uses_assemblyai_end_of_turn(
-            user_config, turn_stop_strategy
+        if turn_strategy == "assemblyai" and not stt_uses_assemblyai_end_of_turn(
+            user_config, turn_strategy
         ):
             logger.warning(
                 f"[run {workflow_run_id}] turn_stop_strategy=assemblyai needs an "
                 "AssemblyAI Universal-3 streaming model; keeping transcription-based turns"
             )
-        uses_external_turns = cascade_uses_external_turns(
-            user_config, turn_stop_strategy
+        uses_external_turns = cascade_uses_external_turns(user_config, turn_strategy)
+        strategies = (
+            stt.service_metadata_frame().user_turn_strategies if eager_enabled else None
         )
+        eager_match_policy = strategies.match_policy if strategies else None
         user_turn_strategies = _create_non_realtime_user_turn_strategies(
             run_configs,
             uses_external_turns=uses_external_turns,
             track_eager_user_turns=eager_enabled,
+            eager_match_policy=eager_match_policy,
         )
         turn_start_strategy = run_configs.get(
             "turn_start_strategy", DEFAULT_TURN_START_STRATEGY

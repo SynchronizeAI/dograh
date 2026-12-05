@@ -47,10 +47,10 @@ from api.services.pipecat.run_pipeline import (
     DEFAULT_TURN_START_MIN_WORDS,
     DEFAULT_USER_TURN_STOP_TIMEOUT,
     EXTERNAL_TURN_USER_STOP_TIMEOUT,
+    _bind_stt_fallback_turns,
     _create_non_realtime_user_turn_start_strategies,
     _create_non_realtime_user_turn_stop_strategies,
     _create_non_realtime_user_turn_strategies,
-    _bind_stt_fallback_turns,
     _create_realtime_user_turn_config,
     _resolve_user_turn_stop_timeout,
 )
@@ -108,6 +108,23 @@ def test_non_realtime_eager_strategies_only_for_enabled_flux(
     elif external:
         assert isinstance(strategies.start[0], ExternalUserTurnStartStrategy)
         assert strategies.start[0]._enable_interruptions is True
+
+
+def test_eager_external_turns_preserve_min_words_barge_in_policy_and_match_policy():
+    from pipecat.services.soniox.stt import _SonioxWhitespaceMatch
+
+    policy = _SonioxWhitespaceMatch()
+    strategies = _create_non_realtime_user_turn_strategies(
+        {"turn_start_strategy": "min_words", "turn_start_min_words": 4},
+        uses_external_turns=True,
+        track_eager_user_turns=True,
+        eager_match_policy=policy,
+    )
+
+    assert isinstance(strategies, EagerUserTurnStrategies)
+    assert isinstance(strategies.start[0], MinWordsUserTurnStartStrategy)
+    assert strategies.start[0]._min_words == 4
+    assert strategies.stop[0].match_policy is policy
 
 
 def test_gemini_realtime_uses_local_vad_without_local_interruptions():

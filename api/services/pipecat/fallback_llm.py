@@ -73,6 +73,7 @@ class _Attempt:
 @dataclass
 class _Race:
     started: float = field(default_factory=time.monotonic)
+    speculative: bool = False
     hedge_started: float | None = None
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     attempts: list[_Attempt] = field(default_factory=list)
@@ -396,6 +397,10 @@ class FallbackLLMProcessor(LLMService):
         for attempt, frame in race.metrics:
             for data in frame.data:
                 if isinstance(data, TTFBMetricsData):
+                    if race.speculative and attempt.first_byte is not None:
+                        data.speculation_saved_s = max(
+                            0, race.hedge_started - attempt.first_byte
+                        )
                     data.value = max(
                         0,
                         race.started + data.value - race.hedge_started,
@@ -409,13 +414,9 @@ class FallbackLLMProcessor(LLMService):
     ) -> None:
         if race.hedge_started is None or race.hedge_started == race.started:
             return
-        data.ttfat = max(
-            0, race.started + data.ttfat - race.hedge_started
-        )
+        data.ttfat = max(0, race.started + data.ttfat - race.hedge_started)
         if attempt.first_output is not None:
-            data.ttfb = max(
-                0, race.started + attempt.first_output - race.hedge_started
-            )
+            data.ttfb = max(0, race.started + attempt.first_output - race.hedge_started)
         elif attempt.first_byte is not None:
             data.ttfb = max(0, attempt.first_byte - race.hedge_started)
         else:
@@ -497,7 +498,7 @@ class FallbackLLMProcessor(LLMService):
             # Its deferred transition must still be retired just as it would
             # be by LLMService._begin_tool_response on a single service.
             service._discard_pending_node_transition_calls("new_context")
-        race = _Race()
+        race = _Race(speculative=is_speculative)
         # Speculation buys the primary time, not an earlier backup request.
         # A matching commit wakes this race and starts its no-output budget.
         if not self._speculation_gate.is_speculating:

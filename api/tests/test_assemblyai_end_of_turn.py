@@ -4,7 +4,10 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 from pipecat.services.assemblyai.stt import is_u3_pro_model
 from pipecat.transcriptions.language import Language
-from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
+from pipecat.turns.user_turn_strategies import (
+    EagerUserTurnStrategies,
+    ExternalUserTurnStrategies,
+)
 from pydantic import ValidationError
 
 from api.schemas.ai_model_configuration import EffectiveAIModelConfiguration
@@ -18,6 +21,7 @@ from api.services.pipecat.service_factory import (
     cascade_uses_external_turns,
     create_stt_service,
     stt_uses_assemblyai_end_of_turn,
+    stt_uses_eager_end_of_turn,
 )
 
 AUDIO = SimpleNamespace(transport_in_sample_rate=16000)
@@ -65,6 +69,8 @@ def test_assemblyai_37_agent_is_selectable_and_default_model_is_unchanged():
     assert (
         "ko" in properties["language"]["model_options"][ASSEMBLYAI_REALTIME_AGENT_MODEL]
     )
+    assert config.enable_eager_end_of_turn is False
+    assert "default" not in properties["enable_eager_end_of_turn"]
 
 
 def test_default_assemblyai_keeps_pipecat_turn_mode():
@@ -93,6 +99,31 @@ def test_opt_in_sends_37_agent_model_and_lets_assemblyai_end_the_turn():
     assert service._settings.language_codes == [Language.KO]
     assert "min_turn_silence" not in query
     assert "max_turn_silence" not in query
+
+
+def test_assemblyai_eager_turns_require_both_opt_ins():
+    enabled = AssemblyAISTTConfiguration(
+        api_key="test-key",
+        model=ASSEMBLYAI_REALTIME_AGENT_MODEL,
+        enable_eager_end_of_turn=True,
+    )
+    config = SimpleNamespace(stt=enabled)
+
+    assert stt_uses_eager_end_of_turn(config, "assemblyai")
+    assert not stt_uses_eager_end_of_turn(config, "transcription")
+    assert not stt_uses_eager_end_of_turn(
+        SimpleNamespace(
+            stt=AssemblyAISTTConfiguration(
+                api_key="test-key", model=ASSEMBLYAI_REALTIME_AGENT_MODEL
+            )
+        ),
+        "assemblyai",
+    )
+    service = create_stt_service(config, AUDIO, turn_stop_strategy="assemblyai")
+    assert service.eager_end_of_turn_enabled
+    assert isinstance(
+        service.service_metadata_frame().user_turn_strategies, EagerUserTurnStrategies
+    )
 
 
 def test_max_turn_silence_setting_reaches_assemblyai():

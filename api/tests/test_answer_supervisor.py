@@ -267,6 +267,25 @@ async def test_gate_withdraws_a_dropped_speculation_only_when_eager_is_tracked(e
 
 
 @pytest.mark.asyncio
+async def test_opening_gate_keeps_eager_reply_held_until_greeting_finishes():
+    async with call(eager=True, listening_window_ms=1) as c:
+        opening = await verdict(c)
+        assert opening.action.value == "start_opening"
+        assert c.supervisor.commit(opening)
+        assert c.supervisor.observing_opening
+
+        await begin_user_turn(c)
+        await c.worker.queue_frame(EagerTranscriptionFrame("Hello", "synthetic", ""))
+        assert await c.worker.flush_pipeline(timeout=0.5)
+
+        assert c.supervisor.llm_gate().dropped_contexts == 1
+        assert not context_requests(c)
+        assert c.supervisor.observing_opening
+        c.supervisor.opening_finished()
+        assert c.supervisor.llm_gate().closed
+
+
+@pytest.mark.asyncio
 async def test_eager_on_pins_screening_timing_window():
     async with call(eager=True, listening_window_ms=1000) as c:
         gate = c.supervisor.llm_gate()

@@ -204,3 +204,37 @@ def test_note_taking_model_and_other_providers_do_not_take_assemblyai_turns():
     assert not cascade_uses_external_turns(agent, None)
     assert cascade_uses_external_turns(agent, "assemblyai")
     assert cascade_uses_external_turns(flux, "transcription")
+
+
+def test_eager_match_policy_reads_the_primary_of_a_fallback_stt():
+    from api.services.pipecat.run_pipeline import _eager_match_policy
+
+    config = EffectiveAIModelConfiguration.model_validate(
+        {
+            "stt": {
+                "provider": "assemblyai",
+                "api_key": "primary-key",
+                "model": ASSEMBLYAI_REALTIME_AGENT_MODEL,
+                "enable_eager_end_of_turn": True,
+            },
+            "stt_fallback": {
+                "rules": [
+                    {
+                        "condition": {"type": "error"},
+                        "target": {
+                            "provider": "soniox",
+                            "api_key": "backup-key",
+                            "model": "stt-rt-v6",
+                        },
+                    }
+                ]
+            },
+        }
+    )
+
+    stt = create_stt_service(config, AUDIO, turn_stop_strategy="assemblyai")
+
+    assert isinstance(stt, FallbackSTTService)
+    strategies = stt.primary.service_metadata_frame().user_turn_strategies
+    assert isinstance(strategies, EagerUserTurnStrategies)
+    assert _eager_match_policy(stt) is strategies.match_policy

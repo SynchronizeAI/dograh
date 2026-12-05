@@ -318,6 +318,12 @@ def _create_non_realtime_user_turn_strategies(
     )
 
 
+def _eager_match_policy(stt):
+    """The eager match policy of the STT that ends turns; a fallback STT reports its primary's."""
+    strategies = getattr(stt, "primary", stt).service_metadata_frame().user_turn_strategies
+    return strategies.match_policy if strategies else None
+
+
 def _bind_stt_fallback_turns(
     stt,
     user_aggregator,
@@ -1109,15 +1115,11 @@ async def _run_pipeline_impl(
                 "AssemblyAI Universal-3 streaming model; keeping transcription-based turns"
             )
         uses_external_turns = cascade_uses_external_turns(user_config, turn_strategy)
-        strategies = (
-            stt.service_metadata_frame().user_turn_strategies if eager_enabled else None
-        )
-        eager_match_policy = strategies.match_policy if strategies else None
         user_turn_strategies = _create_non_realtime_user_turn_strategies(
             run_configs,
             uses_external_turns=uses_external_turns,
             track_eager_user_turns=eager_enabled,
-            eager_match_policy=eager_match_policy,
+            eager_match_policy=_eager_match_policy(stt) if eager_enabled else None,
         )
         turn_start_strategy = run_configs.get(
             "turn_start_strategy", DEFAULT_TURN_START_STRATEGY

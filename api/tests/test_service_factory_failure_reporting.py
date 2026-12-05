@@ -66,7 +66,7 @@ def test_service_factory_tags_success_with_authoritative_ownership():
         ("sarvam", "sarvam-105b"),
     ],
 )
-def test_every_factory_provider_runs_tool_calls_sequentially(
+def test_every_factory_provider_uses_pipecat_parallel_tool_dispatch(
     monkeypatch, provider, model
 ):
     import api.services.pipecat.service_factory as factory
@@ -75,7 +75,7 @@ def test_every_factory_provider_runs_tool_calls_sequentially(
         Settings = factory.MiniMaxLLMService.Settings
 
         def __init__(self, **kwargs):
-            assert kwargs["run_in_parallel"] is False
+            assert "run_in_parallel" not in kwargs
             self._settings = kwargs.get("settings")
 
         def get_llm_adapter(self):

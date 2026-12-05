@@ -71,7 +71,7 @@ def context():
 
 
 def instrument():
-    service = DograhAnthropicLLMService(api_key="offline-key", run_in_parallel=False)
+    service = DograhAnthropicLLMService(api_key="offline-key")
     service._setup = FrameProcessorSetup(
         clock=SystemClock(),
         task_manager=TaskManager(),
@@ -95,13 +95,13 @@ def instrument():
             {"ok": True}, properties=FunctionCallResultProperties(run_llm=False)
         )
 
-    async def sequential(items):
+    async def run_items(items):
         for item in items:
             await service._run_function_call(item)
 
     service.push_frame = push
     service.broadcast_frame = broadcast
-    service._run_sequential_function_calls = sequential
+    service._run_parallel_function_calls = run_items
     service.register_function("save", handler)
     service.register_function("record_answer_ko", handler)
     return service, frames, calls

@@ -115,10 +115,17 @@ class AgentRuntime:
     _tool_execution_owner: ToolExecutionOwner | None = field(
         default=None, init=False, repr=False
     )
+    _transition_siblings: dict[str, set[str]] = field(
+        default_factory=dict, init=False, repr=False
+    )
     _tool_handlers: dict[
         FunctionCallHandler,
         tuple[
-            FunctionCallHandler, float | None, Callable[[], bool], ToolMessages | None
+            FunctionCallHandler,
+            float | None,
+            Callable[[], bool],
+            ToolMessages | None,
+            bool,
         ],
     ] = field(default_factory=dict, init=False, repr=False)
 
@@ -144,10 +151,19 @@ class AgentRuntime:
 
         @wraps(handler)
         async def bound(params: FunctionCallParams) -> None:
+            tool_call_id = getattr(params, "tool_call_id", "")
+            siblings = self._transition_siblings.pop(tool_call_id, None)
+            if is_node_transition and siblings:
+                tasks = [
+                    execution.task
+                    for tool_call_id in siblings
+                    if (execution := self._tool_execution_owner.get(tool_call_id))
+                    is not None
+                    and execution.task is not None
+                ]
+                await asyncio.shield(asyncio.gather(*tasks, return_exceptions=True))
             if not is_node_transition:
-                execution = self._tool_execution_owner.get(
-                    getattr(params, "tool_call_id", "")
-                )
+                execution = self._tool_execution_owner.get(tool_call_id)
                 if execution is None and can_accept():
                     execution = self._tool_execution_owner.start(
                         handler, params, timeout_secs, messages
@@ -183,20 +199,30 @@ class AgentRuntime:
             finally:
                 self.tool_tasks.discard(task)
 
-        if not is_node_transition:
-            self._tool_handlers[bound] = (handler, timeout_secs, can_accept, messages)
+        self._tool_handlers[bound] = (
+            handler,
+            timeout_secs,
+            can_accept,
+            messages,
+            is_node_transition,
+        )
         return bound
 
     async def _prepare_tool_calls(
         self, llm: LLMService, runner_items: Sequence[FunctionCallRunnerItem]
     ) -> None:
         """Accept the whole batch before a transition can tear down its worker."""
+        accepted: set[str] = set()
+        transitions: list[str] = []
         for item in runner_items:
             binding = self._tool_handlers.get(item.registry_item.handler)
             if binding is None:
                 continue
-            handler, timeout_secs, can_accept, messages = binding
+            handler, timeout_secs, can_accept, messages, is_node_transition = binding
             if not can_accept():
+                continue
+            if is_node_transition:
+                transitions.append(item.tool_call_id)
                 continue
             params = FunctionCallParams(
                 function_name=item.function_name,
@@ -218,6 +244,11 @@ class AgentRuntime:
                 or llm._function_call_timeout_secs,
                 messages,
             )
+            accepted.add(item.tool_call_id)
+
+        if accepted:
+            for tool_call_id in transitions:
+                self._transition_siblings[tool_call_id] = accepted.copy()
 
     async def finish_tool_calls(self) -> None:
         if self._tool_execution_owner is not None:

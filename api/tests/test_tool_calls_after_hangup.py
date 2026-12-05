@@ -129,18 +129,26 @@ async def test_started_save_survives_hangup_and_llm_cleanup(running_engine):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transition_first", [False, True])
-async def test_mixed_batch_saves_even_if_transition_cancels_llm_immediately(
+async def test_mixed_batch_waits_for_save_before_transition_and_records_it(
     running_engine, transition_first
 ):
     engine, llm = running_engine
-    ended, saved = asyncio.Event(), asyncio.Event()
+    save_started, release_save, ended, saved = (
+        asyncio.Event(),
+        asyncio.Event(),
+        asyncio.Event(),
+        asyncio.Event(),
+    )
 
     async def save(p):
-        await ended.wait()
-        saved.set()
+        save_started.set()
+        await release_save.wait()
         await p.result_callback({"saved": True})
+        saved.set()
 
     async def end(p):
+        assert saved.is_set()
+        assert engine._gathered_context["tool_results"][0]["result"] == {"saved": True}
         engine._call_disposed = True
         ended.set()
         await p.result_callback(
@@ -155,6 +163,9 @@ async def test_mixed_batch_saves_even_if_transition_cancels_llm_immediately(
     )
     calls = [call(engine, "save_booking"), call(engine, "end_call", "end-1")]
     await llm.run_function_calls(calls[::-1] if transition_first else calls)
+    await asyncio.wait_for(save_started.wait(), 1)
+    assert not ended.is_set()
+    release_save.set()
     await asyncio.wait_for(ended.wait(), 1)
     await llm.cleanup()
     await asyncio.wait_for(saved.wait(), 1)

@@ -9,7 +9,12 @@ from anthropic.types.beta import BetaRawMessageStreamEvent
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.clocks.system_clock import SystemClock
-from pipecat.frames.frames import FunctionCallResultProperties, LLMTextFrame
+from pipecat.frames.frames import (
+    BotStoppedSpeakingFrame,
+    FunctionCallResultProperties,
+    InterruptionFrame,
+    LLMTextFrame,
+)
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
 from pipecat.utils.asyncio.task_manager import TaskManager
@@ -65,6 +70,7 @@ def context():
                     {"answer": {"type": "string"}},
                     ["answer"],
                 ),
+                FunctionSchema("end_call", "End the call", {}, []),
             ]
         ),
     )
@@ -104,6 +110,7 @@ def instrument():
     service._run_parallel_function_calls = run_items
     service.register_function("save", handler)
     service.register_function("record_answer_ko", handler)
+    service.register_function("end_call", handler, is_node_transition=True)
     return service, frames, calls
 
 
@@ -145,6 +152,62 @@ async def test_xml_invoke_recovers_and_never_reaches_speech():
     assert "function_calls" not in speech(frames)
     assert "내부 답변" not in speech(frames)
     assert "안녕하세요." in speech(frames) and "확인했습니다." in speech(frames)
+
+
+@pytest.mark.asyncio
+async def test_recovered_text_call_executes_with_one_response_generation():
+    service, _frames, calls = instrument()
+    generation = service._tool_response_generation
+    install(
+        service,
+        text_stream(
+            '<function_calls><invoke name="save">'
+            '<parameter name="answer">recovered</parameter>'
+            "</invoke></function_calls>"
+        ),
+    )
+
+    await service._process_context(context())
+
+    assert service._tool_response_generation == generation + 1
+    assert [(name, args) for name, args, _ in calls] == [
+        ("save", {"answer": "recovered"})
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_recovered_speech_save_transition_waits_for_stop_and_drops_on_interruption(
+    interrupted,
+):
+    service, frames, calls = instrument()
+    install(
+        service,
+        text_stream(
+            "Goodbye. <function_calls>"
+            '<invoke name="save"><parameter name="answer">saved</parameter></invoke>'
+            '<invoke name="end_call"></invoke>'
+            "</function_calls>"
+        ),
+    )
+
+    await service._process_context(context())
+
+    assert "Goodbye." in speech(frames)
+    assert calls == []
+    pending = [
+        call.function_name for call in service._pending_node_transition_function_calls
+    ]
+    assert pending == ["save", "end_call"]
+    if interrupted:
+        await service.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+    await service.process_frame(BotStoppedSpeakingFrame(), FrameDirection.UPSTREAM)
+
+    assert [(name, args) for name, args, _ in calls] == (
+        []
+        if interrupted
+        else [("save", {"answer": "saved"}), ("end_call", {})]
+    )
 
 
 @pytest.mark.asyncio

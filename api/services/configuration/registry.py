@@ -2619,6 +2619,15 @@ class SonioxSTTConfiguration(BaseSTTConfiguration):
             "keeps Soniox's default. Used with Soniox endpoint detection."
         ),
     )
+    number_hold_ms: int = Field(
+        default=0,
+        ge=0,
+        le=5000,
+        description=(
+            "Extra maximum silence (ms) after a partial transcript ends in a number. "
+            "Set to 0 to disable."
+        ),
+    )
 
 
 @register_stt(provider=AZURE_SPEECH_PROVIDER)

@@ -47,7 +47,11 @@ from pipecat.turns.user_turn_strategies import (
 
 import api.services.pipecat.run_pipeline as run_pipeline_module
 from api.schemas.workflow_configurations import WorkflowConfigurationDefaults
-from api.services.configuration.registry import ServiceProviders
+from api.services.configuration.registry import (
+    AssemblyAISTTConfiguration,
+    ServiceProviders,
+    SonioxSTTConfiguration,
+)
 from api.services.pipecat.run_pipeline import (
     DEFAULT_TURN_START_MIN_WORDS,
     DEFAULT_USER_TURN_STOP_TIMEOUT,
@@ -350,6 +354,24 @@ def test_non_realtime_uses_external_stop_for_external_turn_stt():
 
     assert len(strategies) == 1
     assert isinstance(strategies[0], ExternalUserTurnStopStrategy)
+
+
+@pytest.mark.parametrize(
+    ("stt_config", "expected_timeout"),
+    [
+        (SonioxSTTConfiguration(api_key="test-key", number_hold_ms=700), 0.7),
+        (SonioxSTTConfiguration(api_key="test-key"), 0),
+        (AssemblyAISTTConfiguration(api_key="test-key", number_hold_ms=700), 0),
+    ],
+    ids=["soniox-hold", "soniox-default", "assemblyai-in-service"],
+)
+def test_external_turn_stop_uses_soniox_number_hold_only(stt_config, expected_timeout):
+    strategies = _create_non_realtime_user_turn_strategies(
+        {}, uses_external_turns=True, stt_config=stt_config
+    )
+
+    assert isinstance(strategies.stop[0], ExternalUserTurnStopStrategy)
+    assert strategies.stop[0]._number_hold_timeout == expected_timeout
 
 
 def test_non_realtime_default_uses_speech_timeout_stop():

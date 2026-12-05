@@ -79,9 +79,15 @@ def _invalid_arguments(context: Any, name: str, arguments: Any) -> str | None:
     if not isinstance(tools, ToolsSchema):
         return None
     advertised = next(
-        (tool.to_default_dict()["parameters"] for tool in tools.standard_tools if tool.name == name),
-        {"type": "object"},
+        (
+            tool.to_default_dict()["parameters"]
+            for tool in tools.standard_tools
+            if tool.name == name
+        ),
+        None,
     )
+    if advertised is None:
+        return None
     schema = _validation_rules(advertised)
     if not isinstance(arguments, Mapping):
         return "Arguments must be an object"
@@ -188,9 +194,11 @@ class AgentRuntime:
 
         @wraps(handler)
         async def bound(params: FunctionCallParams) -> None:
-            tool_call_id = getattr(params, "tool_call_id", "")
+            tool_call_id = params.tool_call_id
             if is_node_transition and (detail := _invalid_arguments(
-                params.context, params.function_name, params.arguments
+                params.context,
+                params.function_name,
+                params.arguments,
             )):
                 await params.result_callback(
                     {"status": "invalid", "retryable": False,
@@ -207,11 +215,25 @@ class AgentRuntime:
                     is not None
                     and execution.task is not None
                 ]
-                await asyncio.shield(asyncio.gather(*tasks, return_exceptions=True))
+                if tasks:
+                    await asyncio.shield(
+                        asyncio.gather(*tasks, return_exceptions=True)
+                    )
                 failed = any(
-                    (e := self._tool_execution_owner.get(s)) is None or
-                    e.properties and e.properties.is_error or isinstance(e.result, dict) and
-                    e.result.get("status") in {"error", "unknown"} for s in siblings
+                    (execution := self._tool_execution_owner.get(s)) is not None
+                    and execution.task is not None
+                    and execution.task.done()
+                    and (
+                        bool(
+                            execution.properties
+                            and execution.properties.is_error
+                        )
+                        or (
+                            isinstance(execution.result, dict)
+                            and execution.result.get("status") in {"error", "unknown"}
+                        )
+                    )
+                    for s in siblings
                 )
                 if failed:
                     await params.result_callback(
@@ -236,15 +258,14 @@ class AgentRuntime:
             if not engine.agent_can_act(self):
                 logger.info(
                     "Skipping inactive tool {} [{}] (visit={})",
-                    getattr(params, "function_name", "unknown"),
-                    getattr(params, "tool_call_id", "unknown"),
+                    params.function_name,
+                    params.tool_call_id,
                     self.visit_id,
                 )
-                if hasattr(params, "result_callback"):
-                    await params.result_callback(
-                        {"status": "skipped", "reason": "agent_inactive"},
-                        properties=CallProps(run_llm=False),
-                    )
+                await params.result_callback(
+                    {"status": "skipped", "reason": "agent_inactive"},
+                    properties=CallProps(run_llm=False),
+                )
                 return
             task = asyncio.current_task()
             self.tool_tasks.add(task)

@@ -2068,7 +2068,8 @@ class PipecatEngine:
 
     async def _interrupt_tool_waiting_speech(self, *_args) -> None:
         """Stop a waiting line at the transport while leaving tool execution live."""
-        if owner := self.active_agent._tool_execution_owner:
+        owner = self.active_agent._tool_execution_owner
+        if owner is not None:
             owner.reset_rounds(self.context)
         if self._transport_output is None or not any(
             speech.interrupt_on_user_speech and not speech.done

@@ -331,7 +331,13 @@ async def test_edge_speech_policy_preserves_node_transition(
         "collect_info", "agent", transition_speech="Let me ask a few questions."
     )
     result = AsyncMock()
-    await transition(SimpleNamespace(arguments={}, result_callback=result))
+    await transition(SimpleNamespace(
+        function_name="collect_info",
+        tool_call_id="collect-info",
+        arguments={},
+        context=engine.context,
+        result_callback=result,
+    ))
 
     if is_realtime:
         engine.call_worker.queue_frame.assert_not_awaited()

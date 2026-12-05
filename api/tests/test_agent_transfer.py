@@ -547,7 +547,13 @@ async def test_handoff_waits_for_inflight_node_transition(monkeypatch, transitio
     )
     callback = AsyncMock()
     transition_task = asyncio.create_task(
-        transition(SimpleNamespace(arguments={}, result_callback=callback))
+        transition(SimpleNamespace(
+            function_name="finish",
+            tool_call_id="finish-call",
+            arguments={},
+            context=engine.context,
+            result_callback=callback,
+        ))
     )
     transfer_task = None
     try:
@@ -2107,7 +2113,13 @@ async def test_retired_tools_keep_their_origin_and_cannot_control_the_new_agent(
     handler = AsyncMock()
     bound = source.bind_tool(engine, handler)
     engine._active_agent = stub_agent_runtime(visit_id="replacement")
-    await bound(SimpleNamespace())
+    await bound(SimpleNamespace(
+        function_name="retired_tool",
+        tool_call_id="retired-call",
+        arguments={},
+        context=engine.context,
+        result_callback=AsyncMock(),
+    ))
     handler.assert_not_awaited()
 
 

@@ -110,8 +110,7 @@ def register_event_handlers(
         run_model_configuration: The call-scoped configuration the run was
             authorized with; the first agent runs on it unless the fetch
             patches it.
-        stt: The call's STT; a fetch's ``speech_terms`` (comma-separated)
-            become its keyterms (``apply_stt_keyterms``).
+        stt: Pre-call speech terms and business facts use ``apply_stt_keyterms``.
 
     Returns:
         In-memory recording buffers for use by other handlers.
@@ -170,15 +169,14 @@ def register_event_handlers(
             )
         engine.record_context({"pre_call_fetch_outcome": fetched.outcome})
         terms = fetched.speech_terms
-        keyterms = (
-            [t.strip() for t in terms.split(",") if t.strip()]
-            if isinstance(terms, str)
-            else []
-        )
-        if stt is not None and keyterms:
+        terms = terms.split(",") if isinstance(terms, str) else terms
+        keyterms = [
+            term.strip() for term in terms if isinstance(term, str) and term.strip()
+        ] if isinstance(terms, list) else []
+        if stt is not None and (keyterms or fetched.speech_general):
             try:
-                await apply_stt_keyterms(stt, keyterms)
-                logger.info(f"Pre-call speech terms sent to STT: {len(keyterms)}")
+                await apply_stt_keyterms(stt, keyterms, fetched.speech_general)
+                logger.info(f"STT sent: {len(keyterms)} terms, {len(fetched.speech_general)} facts")
             except Exception as e:
                 logger.warning(f"Pre-call speech terms not applied: {type(e).__name__}")
         if fetched.model_overrides is None:

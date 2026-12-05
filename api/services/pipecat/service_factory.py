@@ -135,6 +135,7 @@ from pipecat.services.sarvam.tts import SarvamTTSService, SarvamTTSSettings
 from pipecat.services.smallest.stt import SmallestSTTService, SmallestSTTSettings
 from pipecat.services.smallest.tts import SmallestTTSService, SmallestTTSSettings
 from pipecat.services.soniox.stt import (
+    SonioxContextGeneralItem,
     SonioxContextObject,
     SonioxSTTService,
     SonioxSTTSettings,
@@ -274,6 +275,7 @@ def _resolve_elevenlabs_stt_language(
 
 MURF_STREAM_PATH = "/v1/speech/stream-input"
 MURF_DEFAULT_BASE_URL = "https://global.api.murf.ai"
+_ASSEMBLYAI_KEYTERM_LIMIT = 100
 
 
 def _murf_websocket_url(base_url: str | None) -> str:
@@ -740,7 +742,9 @@ def get_stt_settings_update(
     return type(stt._settings)(**settings) if settings else None
 
 
-async def apply_stt_keyterms(stt: STTService, keyterms: list[str]) -> None:
+async def apply_stt_keyterms(
+    stt: STTService, keyterms: list[str], general: dict[str, str] | None = None
+) -> None:
     """Boost one call's terms on its running STT, a fallback's backup included.
 
     The workflow ``dictionary`` is read once, when the STT is built and before
@@ -751,11 +755,18 @@ async def apply_stt_keyterms(stt: STTService, keyterms: list[str]) -> None:
     """
     for service in getattr(stt, "services", None) or [stt]:
         if isinstance(service, AssemblyAISTTService):
-            terms = keyterms[:100]  # AssemblyAI's limit: more is an error, a failover
+            if not keyterms:
+                continue
+            terms = keyterms[:_ASSEMBLYAI_KEYTERM_LIMIT]
             service._settings.keyterms_prompt = terms  # for a reconnect's URL
             await service._send_update_configuration(keyterms_prompt=terms)
         elif isinstance(service, SonioxSTTService):
-            context = SonioxContextObject(terms=keyterms)
+            existing = service._settings.context
+            base = existing if isinstance(existing, SonioxContextObject) else SonioxContextObject()
+            pairs = general or {}
+            general_items = [SonioxContextGeneralItem(key=k, value=v) for k, v in pairs.items()]
+            updates = {"terms": keyterms or base.terms, "general": general_items or base.general}
+            context = base.model_copy(update=updates)
             await service.queue_frame(
                 STTUpdateSettingsFrame(delta=SonioxSTTSettings(context=context))
             )
@@ -953,7 +964,7 @@ def create_single_stt_service(
     elif user_config.stt.provider == ServiceProviders.ASSEMBLYAI.value:
         settings_kwargs = {"model": user_config.stt.model, **configurable_settings}
         if keyterms:
-            settings_kwargs["keyterms_prompt"] = keyterms
+            settings_kwargs["keyterms_prompt"] = keyterms[:_ASSEMBLYAI_KEYTERM_LIMIT]
         # Default stays Pipecat turn mode. AssemblyAI's own end of turn is the
         # workflow's opt-in, and only for models Pipecat will actually run it on.
         assemblyai_turns = stt_uses_assemblyai_end_of_turn(

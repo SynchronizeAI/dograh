@@ -492,8 +492,9 @@ def running_stt():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("as_json_list", [False, True])
 async def test_pre_call_speech_terms_reach_the_running_stt_without_holding_the_opening(
-    monkeypatch,
+    monkeypatch, as_json_list
 ):
     stt = running_stt()
     reconnecting, reconnected = asyncio.Event(), asyncio.Event()
@@ -504,10 +505,17 @@ async def test_pre_call_speech_terms_reach_the_running_stt_without_holding_the_o
 
     stt.backup._do_reconnect = slow_reconnect
     many = [f"Term {n}" for n in range(120)]
+    raw_terms = ["Acme Roofing", " Jane Doe ", "", *many]
     fetch_task, release = pending_fetch(
         PreCallFetchResult(
             initial_context={"customer": "after"},
-            speech_terms=",".join(["Acme Roofing", " Jane Doe ", "", *many]),
+            speech_terms=raw_terms if as_json_list else ",".join(raw_terms),
+            speech_general={
+                "business name": "Acme Plumbing",
+                "service area": "Seoul",
+                "services offered": "Drain repair, Boiler service",
+                "staff names": "Jane Doe, Alex Kim",
+            },
             outcome="completed",
         )
     )
@@ -528,12 +536,23 @@ async def test_pre_call_speech_terms_reach_the_running_stt_without_holding_the_o
     # applies the terms after.
     call.engine.start_initial_agent.assert_awaited_once()
     [(update,)] = [c.args for c in stt.backup.queue_frame.await_args_list]
+    context = update.delta.context
+    assert context.terms == terms
+    assert [(item.key, item.value) for item in context.general] == [
+        ("business name", "Acme Plumbing"),
+        ("service area", "Seoul"),
+        ("services offered", "Drain repair, Boiler service"),
+        ("staff names", "Jane Doe, Alex Kim"),
+    ]
     applying = asyncio.create_task(
         stt.backup.process_frame(update, FrameDirection.DOWNSTREAM)
     )
-    await asyncio.wait_for(reconnecting.wait(), 1)
-    assert stt.backup._settings.context.terms == terms
-    reconnected.set()
+    try:
+        await asyncio.wait_for(reconnecting.wait(), 1)
+        assert stt.backup._settings.context.terms == terms
+        assert stt.backup._settings.context.general == context.general
+    finally:
+        reconnected.set()
     await asyncio.wait_for(applying, 1)
 
 

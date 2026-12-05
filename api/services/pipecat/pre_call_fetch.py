@@ -41,9 +41,10 @@ class PreCallFetchResult:
     # It is validated where it is applied, after the caller is connected, so
     # a malformed value is rejected there rather than failing the fetch.
     model_overrides: Any = None
-    # The hook's `speech_terms` (comma-separated), beside `initial_context`:
+    # The hook's `speech_terms`, beside `initial_context`:
     # the recognizer's alone, so no call variable and nothing kept with the run.
     speech_terms: Any = None
+    speech_general: dict[str, str] = field(default_factory=dict)
     outcome: str = "unavailable"
 
 
@@ -77,6 +78,19 @@ def _extract_initial_context(response_data: Dict[str, Any]) -> Dict[str, Any]:
             return merge_external_initial_context({}, value)
 
     return {}
+
+
+def _extract_speech_general(initial_context: dict) -> dict[str, str]:
+    general = {}
+    for field_name in ("business_name", "service_area", "services_offered", "staff_names"):
+        value = initial_context.get(field_name)
+        if isinstance(value, list):
+            value = ", ".join(
+                filter(None, (item.strip() for item in value if isinstance(item, str)))
+            )
+        if isinstance(value, str) and value.strip():
+            general[field_name.replace("_", " ")] = value.strip()
+    return general
 
 
 async def execute_pre_call_fetch(
@@ -210,6 +224,7 @@ async def execute_pre_call_fetch_result(
                         response_data, "model_overrides"
                     ),
                     speech_terms=_extract_beside_context(response_data, "speech_terms"),
+                    speech_general=_extract_speech_general(initial_context_vars),
                     outcome="completed",
                 )
             else:

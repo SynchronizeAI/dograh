@@ -17,11 +17,11 @@ def _tool_events(index, call):
 class AnthropicSpokenToolCallMixin(SpokenToolCallMixin):
     async def _process_context(self, context):
         self._spoken_tool_context = context
-        self._spoken_tool_generation = self._begin_tool_response()
         await super()._process_context(context)
 
     async def _create_message_stream(self, api_call, params):
         stream = await super()._create_message_stream(api_call, params)
+        self._spoken_tool_generation = self._tool_response_generation
         return self._guard_message_stream(stream)
 
     async def _guard_message_stream(self, stream):

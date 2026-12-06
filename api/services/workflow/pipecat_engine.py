@@ -164,6 +164,7 @@ class PipecatEngine:
         defer_final_extraction: bool = False,
         closing_message: str | None = None,
         closing_tts=None,
+        idle_reminder_language: str | None = None,
     ):
         self._call_worker = task
         self._is_realtime = is_realtime
@@ -212,6 +213,7 @@ class PipecatEngine:
         )
         self._call_dispositions = tuple(call_dispositions or ())
         self._closing_message, self._closing_tts = closing_message, closing_tts
+        self._idle_reminder_language = idle_reminder_language
         self._initialized = False
         self._call_disposed = False
         self._shutdown_task: asyncio.Task | None = None
@@ -564,7 +566,8 @@ class PipecatEngine:
                 if is_end_node:
                     # Speech in the response that called this is already the closing.
                     spoken = self.speech_playback.latest_response(agent.llm)
-                    self._closing_pending = self._mute_pipeline = True
+                    self._mark_call_closing()
+                    self._mute_pipeline = True
                     self._terminal_closing_speech = spoken
 
                 async def on_context_updated() -> None:
@@ -1065,7 +1068,9 @@ class PipecatEngine:
                 await self._register_transition_function_with_llm(
                     edge.get_function_name(),
                     edge.target,
-                    edge.transition_speech,
+                    self._format_prompt(edge.transition_speech)
+                    if edge.transition_speech
+                    else None,
                     edge.data.transition_speech_type,
                     edge.data.transition_speech_recording_id,
                     source_node=node,
@@ -1089,7 +1094,9 @@ class PipecatEngine:
             has_recordings=self._has_recordings,
         )
         functions = await compose_functions_for_node(
-            node=node, custom_tool_manager=manager
+            node=node,
+            custom_tool_manager=manager,
+            format_prompt=self._format_prompt,
         )
         # As in Pipecat Flows, a node's functions replace the previous node's:
         # a handler the new node does not offer can no longer be called.
@@ -1642,6 +1649,11 @@ class PipecatEngine:
                 self._terminal_closing_speech.finish(PlaybackOutcome.INTERRUPTED)
         await asyncio.shield(self._shutdown_task)
 
+    def _mark_call_closing(self) -> None:
+        """Stop idle reminders when a terminal response or tool begins closing."""
+        self._closing_pending = True
+        self.call_monitor.cancel()
+
     async def _queue_closing_speech(self, text: str) -> SpeechPlayback:
         limit = CLOSING_PLAYBACK_TIMEOUT_SECONDS
         if self._closing_tts is not None:
@@ -1706,6 +1718,8 @@ class PipecatEngine:
             call_status == EndTaskReason.END_CALL.value and self._closing_pending
         )
         self._closing_pending = terminal_closing
+        if terminal_closing:
+            self.call_monitor.cancel()
         if not terminal_closing:
             self._call_disposed = True
         await self.opening.close()
@@ -2572,7 +2586,11 @@ class PipecatEngine:
         self._bind_call_monitor(self.active_agent)
 
     def _conversation_enabled(self) -> bool:
-        return self.agent_can_act(self.active_agent) and not self.transfer_in_progress
+        return (
+            self.agent_can_act(self.active_agent)
+            and not self.transfer_in_progress
+            and not self._closing_pending
+        )
 
     def _bind_call_monitor(self, runtime: AgentRuntime) -> None:
         self.speech_playback.observe_responses(runtime.llm)

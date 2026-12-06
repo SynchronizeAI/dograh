@@ -293,12 +293,12 @@ class WorkflowGraph:
     # -----------------------------------------------------------
     def get_required_template_variables(self) -> Set[str]:
         """Extract all template variables referenced in node prompts/greetings
-        and edge transition speeches.
+        edge conditions, and transition speeches.
 
         Scans:
           - Start node: prompt, greeting
           - Agent / End / Global nodes: prompt
-          - All edges: transition_speech
+          - All edges: condition, transition_speech
 
         Returns a set of top-level variable names that the workflow expects
         from the source data (excluding nested paths, fallback vars, and
@@ -321,6 +321,8 @@ class WorkflowGraph:
                 variables |= extract_template_variables(node.greeting)
 
         for edge in self.edges:
+            if edge.condition:
+                variables |= extract_template_variables(edge.condition)
             if edge.transition_speech:
                 variables |= extract_template_variables(edge.transition_speech)
 

@@ -3,7 +3,7 @@
 RealtimeConversationMixin owns the opening TTSSpeakFrame trigger and replaces
 muted caller audio with silence. The engine skips configured edge/tool text
 before arming mute or waiting for playback; recorded audio still uses the
-transport. Idle prompts continue to use LLMMessagesAppendFrame.
+transport. Idle reminders use fixed engine speech without requesting an LLM turn.
 End-node shutdown uses the engine's shared playback wait before sending an
 EndFrame, so sessions stay open while the closing response is being spoken.
 

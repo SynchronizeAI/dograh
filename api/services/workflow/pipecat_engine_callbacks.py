@@ -14,9 +14,6 @@ import re
 from typing import TYPE_CHECKING
 
 from loguru import logger
-from pipecat.frames.frames import (
-    LLMMessagesAppendFrame,
-)
 from pipecat.utils.enums import EndTaskReason
 
 if TYPE_CHECKING:
@@ -28,7 +25,7 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 
 
-async def handle_user_idle(engine: "PipecatEngine", aggregator, attempt: int) -> None:
+async def handle_user_idle(engine: "PipecatEngine", _aggregator, attempt: int) -> None:
     """Execute the monitor's idle decision; timing and retry state live there."""
     logger.info(f"Handling user_idle, attempt: {attempt}")
     if attempt > 1:
@@ -36,9 +33,28 @@ async def handle_user_idle(engine: "PipecatEngine", aggregator, attempt: int) ->
             EndTaskReason.USER_IDLE_MAX_DURATION_EXCEEDED.value
         )
         return
-    content = "The user has been quiet. Politely and briefly ask if they're still there in the language that the user has been speaking so far."
-    engine.call_monitor.reminder = message = {"role": "user", "content": content}
-    await aggregator.push_frame(LLMMessagesAppendFrame([message], run_llm=True))
+    language = (engine._idle_reminder_language or "en").casefold()
+    content = (
+        "여보세요, 듣고 계세요?"
+        if language.startswith("ko")
+        else "Hello, are you still there?"
+    )
+    if engine._is_realtime:
+        speech = engine.speech_playback.expect_response(
+            source=engine.active_agent.llm,
+            interrupt_on_user_speech=True,
+        )
+        speech.manage_text = False
+        await engine.active_agent.speak(content, append_to_context=True)
+    else:
+        speech = await engine.queue_speech(
+            content,
+            append_to_context=True,
+            interrupt_on_user_speech=True,
+        )
+    if not await speech.wait():
+        engine.call_monitor.cancel()
+        engine.call_monitor.resume()
 
 
 # ---------------------------------------------------------------------------

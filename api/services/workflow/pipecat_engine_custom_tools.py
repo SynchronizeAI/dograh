@@ -549,7 +549,7 @@ class CustomToolManager:
                         call_tags.append("end_call_tool")
                     self._engine._gathered_context["call_tags"] = call_tags
 
-                self._engine._closing_pending = True
+                self._engine._mark_call_closing()
                 # Send result callback first
                 await function_call_params.result_callback(
                     {"status": "success", "action": "ending_call"},

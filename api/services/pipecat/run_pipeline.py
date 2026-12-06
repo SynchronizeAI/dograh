@@ -1075,6 +1075,13 @@ async def _run_pipeline_impl(
         context_compaction_enabled=context_compaction_enabled,
         call_dispositions=call_dispositions,
         closing_message=run_configs.get("closing_message"),
+        idle_reminder_language=(
+            getattr(getattr(user_config, "realtime", None), "language", None)
+            if is_realtime
+            else None
+        )
+        or getattr(getattr(user_config, "tts", None), "language", None)
+        or getattr(getattr(user_config, "stt", None), "language", None),
         # Voice calls hand final extraction to the completion worker after hangup.
         defer_final_extraction=True,
     )

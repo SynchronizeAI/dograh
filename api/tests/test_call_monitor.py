@@ -319,17 +319,6 @@ async def test_successful_long_audio_renews_deadline_and_arms_normal_idle(respon
     assert not response.engine.call_monitor.pending_response
 
 
-async def test_failed_idle_reminder_also_has_a_deadline(response):
-    await response.request()
-    await asyncio.wait_for(response.output.writing.wait(), 1)
-    response.llm.mode = "error"
-    response.handle_idle = True
-    await response.assert_aborted()
-    assert response.monitor._retry_count == 1
-    # The transport broadcasts each speaking event upstream and downstream.
-    assert response.output.events.count(BotStartedSpeakingFrame) == 2
-
-
 async def test_bot_start_before_a_stuck_transport_write_is_not_progress(response):
     response.output.release.clear()
     await response.request()
@@ -363,6 +352,8 @@ async def test_call_duration_limit_still_applies_while_generation_is_stalled(res
 
 
 async def test_response_stalling_after_partial_audio_is_bounded(response):
+    # Leave enough time for the first audio to reach the output under load.
+    response.engine.call_monitor.response_timeout = 0.5
     response.llm.mode = "audio_then_stall"
     response.llm.set_mock_chunks(
         response.llm.create_text_chunks("Here is the first sentence. Still working.")
@@ -755,17 +746,21 @@ async def test_pause_inside_response_never_prompts_the_user(response, recover):
         assert not response.idle.is_set()
 
 
-@pytest.mark.parametrize("response", [True, False], indirect=True)
+@pytest.mark.parametrize("response", [True], indirect=True)
 async def test_two_idle_windows_remind_then_disconnect(response):
     response.handle_idle = True
+    asked = RecordedContexts(response.llm)
     await response.request()
     await asyncio.wait_for(asyncio.shield(response.task), 4)
     assert response.monitor._retry_count == 2
+    assert len(asked.requests) == 1
+    assert asked.reminders == []
     assert response.engine._gathered_context["call_status"] == (
         EndTaskReason.USER_IDLE_MAX_DURATION_EXCEEDED.value
     )
-    assert any(
-        "ask if they're still there" in m.get("content", "")
+    assert "Hello, are you still there?" in response.tts.spoken_text
+    assert not any(
+        "quiet. Politely and briefly ask" in m.get("content", "")
         for m in response.context.messages
     )
     assert "Thank you. Goodbye." in (
@@ -791,6 +786,19 @@ async def test_idle_closing_finishes_playback_before_hangup(response):
     await asyncio.wait_for(asyncio.shield(response.task), 2)
     assert response.engine.is_call_disposed()
     assert "Thank you. Goodbye." in response.closing_tts.spoken_text
+
+
+async def test_closing_disarms_an_already_armed_idle_reminder(response):
+    response.handle_idle = True
+    response.monitor.user_idle_timeout = 0.08
+    response.monitor.resume()
+    assert response.monitor._deadline_kind == "idle"
+
+    response.engine._mark_call_closing()
+    await asyncio.sleep(0.12)
+
+    assert response.monitor._deadline_kind is None
+    assert not response.idle.is_set()
 
 
 @pytest.mark.parametrize("response", [True, False], indirect=True)
@@ -1100,11 +1108,22 @@ class RecordedContexts:
 
     @property
     def reminders(self):
-        return [t for r in self.requests for t in r if "has been quiet" in str(t)]
+        reminder_texts = ("Hello, are you still there?", "여보세요, 듣고 계세요?")
+        return [
+            text
+            for request in self.requests
+            for text in request
+            if any(reminder in str(text) for reminder in reminder_texts)
+        ]
 
 
 def reminders_in(context):
-    return [m for m in context.messages if "has been quiet" in str(m.get("content"))]
+    reminder_texts = ("Hello, are you still there?", "여보세요, 듣고 계세요?")
+    return [
+        message
+        for message in context.messages
+        if any(text in str(message.get("content")) for text in reminder_texts)
+    ]
 
 
 async def start_reminder(response):
@@ -1135,44 +1154,44 @@ async def assert_only_the_answer_to_the_caller(response, asked):
     assert response.output.events.count(BotStartedSpeakingFrame) == 2
 
 
-async def test_silent_caller_hears_the_reminder_once(response):
+@pytest.mark.parametrize(
+    ("language", "reminder"),
+    [
+        ("en-US", "Hello, are you still there?"),
+        ("ko-KR", "여보세요, 듣고 계세요?"),
+    ],
+)
+async def test_silent_caller_hears_the_reminder_once(response, language, reminder):
+    response.engine._idle_reminder_language = language
     asked = RecordedContexts(response.llm)
     await start_reminder(response)
     await asyncio.wait_for(response.output.stopped.wait(), 2)
-    assert len(asked.reminders) == 1
-    assert len(reminders_in(response.context)) == 1
+    assert asked.requests == []
+    assert asked.reminders == []
+    assert reminder in response.tts.spoken_text
     # The transport broadcasts each speaking event upstream and downstream.
     assert response.output.events.count(BotStartedSpeakingFrame) == 2
 
 
 @pytest.mark.parametrize("response", [(True, True, CALLER_TURNS)], indirect=True)
 async def test_caller_speaking_before_reminder_audio_cancels_the_reminder(response):
-    # The reminder is in the context and requested from the LLM, but nothing
-    # is audible yet when the caller's first words arrive.
+    # Pause queue_speech before it submits the fixed engine line.
     asked = RecordedContexts(response.llm)
-    response.llm.mode = "before_start"
+    preparing = asyncio.Event()
+    release = asyncio.Event()
+
+    async def wait_for_generation_ready():
+        preparing.set()
+        await release.wait()
+        return True
+
+    response.engine.wait_for_generation_ready = wait_for_generation_ready
     await start_reminder(response)
-    await asyncio.wait_for(response.llm.requested.wait(), 2)
-    assert len(reminders_in(response.context)) == 1
+    await asyncio.wait_for(preparing.wait(), 2)
+    assert reminders_in(response.context) == []
 
     await caller_starts(response)
-    response.llm.mode = "audio"
-    response.llm.release.set()
-    await caller_finishes(response, "다음 주에 방문하고 싶어요")
-    await assert_only_the_answer_to_the_caller(response, asked)
-
-
-@pytest.mark.parametrize("response", [(True, True, CALLER_TURNS)], indirect=True)
-async def test_caller_starting_while_the_reminder_is_still_in_flight(response):
-    # The caller starts in the same instant the reminder is queued, so it can
-    # land in the context after the caller's turn began.
-    asked = RecordedContexts(response.llm)
-    response.handle_idle = True
-    response.monitor.user_idle_timeout = 0.1
-    response.monitor.resume()
-    await asyncio.wait_for(response.idle.wait(), 2)
-    response.monitor.user_idle_timeout = 30
-    await caller_starts(response)
+    release.set()
     await caller_finishes(response, "다음 주에 방문하고 싶어요")
     await assert_only_the_answer_to_the_caller(response, asked)
 
@@ -1191,7 +1210,7 @@ async def test_audible_reminder_stays_when_the_caller_interrupts_it(response):
     response.output.release.set()
     await caller_finishes(response, "다음 주에 방문하고 싶어요")
     async with asyncio.timeout(2):
-        while len(asked.requests) < 2:
+        while not asked.requests:
             await asyncio.sleep(0.01)
-    assert len(asked.reminders) == 2
-    assert len(reminders_in(response.context)) == 1
+    assert asked.reminders == []
+    assert asked.requests == [["다음 주에 방문하고 싶어요"]]

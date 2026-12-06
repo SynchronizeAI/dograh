@@ -144,6 +144,30 @@ class TestContextUpdateBeforeNextCompletion:
     """Test that context is properly updated before the next LLM completion."""
 
     @pytest.mark.asyncio
+    async def test_node_prompt_transition_description_and_speech_render_fallbacks(
+        self, three_node_workflow_no_variable_extraction: WorkflowGraph
+    ):
+        workflow = three_node_workflow_no_variable_extraction
+        node = workflow.nodes["start"]
+        node.prompt = "Prompt {{x | fallback:y}}"
+        edge = node.out_edges[0]
+        edge.condition = "Condition {{x | fallback:y}}"
+        edge.transition_speech = "Speech {{x | fallback:y}}"
+        engine = PipecatEngine(
+            llm=MockLLMService(mock_steps=[], chunk_delay=0),
+            context=LLMContext(),
+            workflow=workflow,
+            call_context_vars={},
+        )
+        engine._register_transition_function_with_llm = AsyncMock()
+
+        await engine._prepare_node(engine.active_agent, node, apply_settings=False)
+
+        assert engine.active_agent.system_prompt == "Prompt y"
+        assert engine.active_agent.tools.standard_tools[0].description == "Condition y"
+        assert engine._register_transition_function_with_llm.await_args.args[2] == "Speech y"
+
+    @pytest.mark.asyncio
     async def test_retired_visit_does_not_queue_transition_speech_after_extraction(
         self, three_node_workflow_no_variable_extraction: WorkflowGraph
     ):

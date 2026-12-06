@@ -98,6 +98,7 @@ async def compose_functions_for_node(
     *,
     node: "Node",
     custom_tool_manager: Optional["CustomToolManager"],
+    format_prompt: Callable[[str], str] = lambda text: text,
 ) -> list[FunctionSchema]:
     """Compose the function/tool schemas for a workflow node.
 
@@ -136,7 +137,8 @@ async def compose_functions_for_node(
     # Transition function schemas
     for outgoing_edge in node.out_edges:
         function_schema = get_function_schema(
-            outgoing_edge.get_function_name(), outgoing_edge.condition
+            outgoing_edge.get_function_name(),
+            format_prompt(outgoing_edge.condition),
         )
         functions.append(function_schema)
 

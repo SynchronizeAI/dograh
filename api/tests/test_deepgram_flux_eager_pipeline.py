@@ -274,18 +274,7 @@ async def test_speculative_tools_wait_for_flux_commit(
     ("release_at", "ending"),
     [
         ("before_eager", "commit"),
-        pytest.param(
-            "between",
-            "commit",
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=TimeoutError,
-                reason=(
-                    "pipecat user aggregator holds a speculation it never ran (fix in pipecat fork); "
-                    "the confirming EndOfTurn then runs no inference"
-                ),
-            ),
-        ),
+        ("between", "commit"),
         ("between", "TurnResumed"),
         ("between", "different transcript"),
         ("after_end", "commit"),

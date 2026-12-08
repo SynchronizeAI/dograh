@@ -125,6 +125,12 @@ class HttpApiConfig(BaseModel):
             "not create credential secrets."
         ),
     )
+    run_async: bool = Field(
+        default=False,
+        description=(
+            "Run this HTTP tool asynchronously without blocking the conversation."
+        ),
+    )
     parameters: list[ToolParameter] | None = Field(
         default=None,
         description="Parameters the model must provide when calling this tool.",

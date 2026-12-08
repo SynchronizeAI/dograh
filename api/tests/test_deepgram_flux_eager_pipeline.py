@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
-from pipecat.frames.frames import LLMContextFrame
+from pipecat.frames.frames import FunctionCallResultFrame, LLMContextFrame
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
@@ -18,6 +18,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
 )
 from pipecat.processors.frame_processor import FrameProcessor
 from pipecat.services.deepgram.flux.stt import DeepgramFluxSTTService
+from pipecat.tests import MockLLMService, MockTTSService
 
 from api.schemas.llm_fallback import NoOutputCondition
 from api.services.configuration.registry import DeepgramSTTConfiguration
@@ -36,7 +37,6 @@ from api.services.pipecat.worker_runner import (
     create_worker_runner,
     wait_for_pipeline_worker_started,
 )
-from pipecat.tests import MockLLMService, MockTTSService
 
 
 class Probe(FrameProcessor):
@@ -236,7 +236,12 @@ async def test_confirmed_flux_guess_releases_once(eager_pipeline):
     assert [f.speculation for f in h.requests()] == [True]
 
 
-async def test_speculative_tools_wait_for_flux_commit(eager_pipeline):
+@pytest.mark.parametrize(
+    "cancel_on_interruption", [True, False], ids=["ordinary", "run_async"]
+)
+async def test_speculative_tools_wait_for_flux_commit(
+    eager_pipeline, cancel_on_interruption
+):
     h = eager_pipeline
     tool_chunks = MockLLMService.create_function_call_chunks("book", {})
     h.primary.set_mock_steps(
@@ -247,7 +252,9 @@ async def test_speculative_tools_wait_for_flux_commit(eager_pipeline):
         ]
     )
     handler = AsyncMock()
-    h.llm.register_function("book", handler)
+    h.llm.register_function(
+        "book", handler, cancel_on_interruption=cancel_on_interruption
+    )
     await h.event("StartOfTurn", "Book")
     await h.event("EagerEndOfTurn", "Book a flight")
     await wait_until(lambda: h.primary.get_current_step() == 1)
@@ -260,3 +267,109 @@ async def test_speculative_tools_wait_for_flux_commit(eager_pipeline):
     assert [f.speculation for f in h.requests()] == (
         [True] if isinstance(h.llm, FallbackLLMProcessor) else [True, False]
     )
+
+
+@pytest.mark.parametrize("run_async", [False, True], ids=["ordinary", "run_async"])
+@pytest.mark.parametrize(
+    ("release_at", "ending"),
+    [
+        ("before_eager", "commit"),
+        pytest.param(
+            "between",
+            "commit",
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=TimeoutError,
+                reason=(
+                    "pipecat user aggregator holds a speculation it never ran (fix in pipecat fork); "
+                    "the confirming EndOfTurn then runs no inference"
+                ),
+            ),
+        ),
+        ("between", "TurnResumed"),
+        ("between", "different transcript"),
+        ("after_end", "commit"),
+    ],
+)
+async def test_async_tool_result_after_eager_end_reaches_the_caller_turn(
+    eager_pipeline, run_async, release_at, ending
+):
+    h = eager_pipeline
+    call_chunks = MockLLMService.create_function_call_chunks(
+        "lookup", {}, tool_call_id="lookup-first"
+    )
+    tool_chunks = MockLLMService.create_text_chunks("I am checking.")[:-1] + call_chunks
+    h.primary.set_mock_steps(
+        [tool_chunks, MockLLMService.create_text_chunks("Correct answer.")]
+    )
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls, results, provider_requests, request_frames = [], [], [], []
+
+    async def lookup(params):
+        calls.append(params.tool_call_id)
+        entered.set()
+        await release.wait()
+        await params.result_callback({"found": "yes"})
+
+    h.llm.register_function("lookup", lookup, cancel_on_interruption=run_async)
+    for service in getattr(h.llm, "_services", [h.primary]):
+        original = service.get_chat_completions
+        process_frame = service.process_frame
+
+        async def observe_frame(frame, direction, original=process_frame):
+            if isinstance(frame, LLMContextFrame):
+                request_frames.append(frame)
+            return await original(frame, direction)
+
+        async def observe_request(context, original=original):
+            provider_requests.append([dict(m) for m in context.messages])
+            return await original(context)
+
+        service.process_frame = observe_frame
+        service.get_chat_completions = observe_request
+    observed_requests = h.requests
+    h.requests = lambda: (
+        observed_requests() + request_frames[len(observed_requests()) :]
+    )
+    broadcast = h.primary.broadcast_frame
+
+    async def observe_result(frame_cls, **kwargs):
+        result = await broadcast(frame_cls, **kwargs)
+        results.extend(
+            [kwargs["result"]] if frame_cls is FunctionCallResultFrame else []
+        )
+        return result
+
+    async def finish_tool():
+        release.set()
+        await wait_until(lambda: len(results) == 1)
+
+    h.primary.broadcast_frame = observe_result
+    await h.event("StartOfTurn", "Look up the status.")
+    await h.event("EndOfTurn", "Look up the status.")
+    await wait_until(entered.is_set)
+    await h.event("StartOfTurn", "What else should I know?")
+    if release_at == "before_eager":
+        await finish_tool()
+    await h.event("EagerEndOfTurn", "What else should I know?")
+    if release_at == "between":
+        await finish_tool()
+    if ending == "TurnResumed":
+        await h.event("TurnResumed")
+    transcript = (
+        "What else should I know?"
+        if ending == "commit"
+        else "Tell me about the price instead."
+    )
+    await h.event("EndOfTurn", transcript)
+    if release_at == "after_end":
+        await finish_tool()
+    await wait_until(lambda: len(h.spoken) == 2)
+    assert calls == ["lookup-first"] and results == [{"found": "yes"}]
+    assert len(provider_requests) == 2 and [f.speculation for f in h.requests()] == [
+        False,
+        release_at == "before_eager",
+    ]
+    messages = {m.get("role"): m.get("content", "") for m in provider_requests[-1]}
+    assert transcript in messages["user"] and "found" in messages["tool"]
+    assert h.spoken == ["I am checking.", "Correct answer."]

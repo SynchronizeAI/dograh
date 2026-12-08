@@ -1849,7 +1849,8 @@ class TestCustomToolManagerUnit:
         lookup.assert_awaited_once_with("cred", 7)
 
     @pytest.mark.asyncio
-    async def test_register_handlers_creates_working_handler(self):
+    @pytest.mark.parametrize("async_tool", [False, True])
+    async def test_register_handlers_creates_working_handler(self, async_tool):
         """Test that register_handlers creates handlers that can execute tools."""
         from api.services.workflow.pipecat_engine_custom_tools import CustomToolManager
 
@@ -1891,6 +1892,7 @@ class TestCustomToolManagerUnit:
                 "config": {
                     "method": "POST",
                     "url": "https://api.example.com/call",
+                    "run_async": async_tool,
                     "parameters": [],
                 },
             },
@@ -1914,6 +1916,9 @@ class TestCustomToolManagerUnit:
             assert "api_call" in registered_handlers
             assert registered_kwargs["api_call"]["timeout_secs"] == pytest.approx(5)
             assert registered_kwargs["api_call"]["is_node_transition"] is False
+            assert registered_kwargs["api_call"]["cancel_on_interruption"] is (
+                not async_tool
+            )
 
         # Now test that the handler works
         handler = registered_handlers["api_call"]

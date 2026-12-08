@@ -3,6 +3,7 @@ import pytest
 from api.schemas.tool import (
     MAX_TRANSFER_CALL_DISPOSITION_LENGTH,
     ContextDestinationMappingConfig,
+    HttpApiConfig,
     TransferCallConfig,
 )
 
@@ -13,6 +14,19 @@ def test_transfer_call_destination_accepts_initial_context_template():
     )
 
     assert config.destination == "{{initial_context.transfer_destination}}"
+
+
+def test_http_tool_run_async_is_optional_and_survives_a_saved_definition():
+    config = HttpApiConfig.model_validate(
+        {"method": "GET", "url": "https://example.com", "run_async": True}
+    )
+
+    saved = config.model_dump()
+    assert saved["run_async"] is True
+    assert HttpApiConfig.model_validate(saved).run_async is True
+    assert (
+        HttpApiConfig.model_json_schema()["properties"]["run_async"]["default"] is False
+    )
 
 
 def test_transfer_call_destination_accepts_provider_specific_literal():

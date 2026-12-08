@@ -23,6 +23,7 @@ from pipecat.clocks.system_clock import SystemClock
 from pipecat.frames.frames import (
     ErrorFrame,
     FunctionCallFromLLM,
+    FunctionCallResultFrame,
     FunctionCallsFromLLMInfoFrame,
     InterruptionFrame,
     LLMContextFrame,
@@ -1466,3 +1467,74 @@ async def test_start_line_follows_the_response_that_called_the_tool(
     assert [
         c.kwargs["text"] for c in engine.queue_speech.await_args_list
     ] == start_lines
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lead_in", [False, True])
+async def test_async_tool_result_stops_waiting_lines(
+    harness, monkeypatch, simple_workflow, lead_in
+):
+    from api.services.workflow.pipecat_engine import PipecatEngine
+
+    engine = PipecatEngine(
+        llm=harness.llm,
+        workflow=simple_workflow,
+        context=LLMContext(),
+        call_context_vars={},
+        workflow_run_id=123,
+    )
+    engine.speech_playback.observe_responses(harness.llm)
+    messages = TypeAdapter(ToolMessages).validate_python(
+        [
+            {"event": "start", "type": "text", "text": "Checking."},
+            {"event": "delayed", "type": "text", "text": "Waiting.", "after_ms": 15},
+        ]
+    )
+    queued, line_speech = [], []
+    line_queued = asyncio.Event()
+
+    async def queue_speech(**kwargs):
+        queued.append(kwargs["text"])
+        speech = engine.speech_playback.create(mute_user=kwargs["mute_user"])
+        line_speech.append(speech)
+        line_queued.set()
+        return speech
+
+    engine.queue_speech = AsyncMock(side_effect=queue_speech)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def lookup(params):
+        entered.set()
+        await release.wait()
+        await params.result_callback({"found": "yes"})
+
+    tool = Part(function_call=FunctionCall(name="lookup", args={}, id="lookup"))
+    parts = [Part(text="One moment."), tool] if lead_in else [tool]
+    engine.active_agent.llm.register_function(
+        "lookup",
+        engine.active_agent.bind_tool(engine, lookup, messages=messages),
+        cancel_on_interruption=False,
+    )
+    install_streams(
+        harness, monkeypatch, Stream(chunk(parts=parts)), Stream(asyncio.Event())
+    )
+    await generate(harness)
+    await asyncio.wait_for(entered.wait(), 1)
+    if lead_in:
+        await asyncio.sleep(0.04)
+    else:
+        await asyncio.wait_for(line_queued.wait(), 1)
+        await asyncio.sleep(0.04)
+        assert not line_speech[0].done
+    assert queued == ([] if lead_in else ["Checking."])
+
+    release.set()
+    await engine.active_agent.finish_tool_calls()
+    results = [
+        f for f in harness.upstream.frames if isinstance(f, FunctionCallResultFrame)
+    ]
+    assert len(results) == 1 and results[0].result == {"found": "yes"}
+    if not lead_in:
+        assert not line_speech[0].done
+    await asyncio.sleep(0.04)
+    assert queued == ([] if lead_in else ["Checking."])

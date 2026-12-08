@@ -344,7 +344,14 @@ def test_create_workflow_run_uses_draft_and_template_context():
     )
     draft = SimpleNamespace(
         id=88,
-        template_context_variables={"name": "draft", "draft_only": "kept"},
+        template_context_variables={
+            "name": "draft",
+            "draft_only": "kept",
+            "called_number": "+15550001111",
+            "caller_number": "+15550002222",
+            "synchronize_tenant": "trusted-tenant",
+            "synchronize_call": "trusted-call",
+        },
     )
     run = SimpleNamespace(
         id=501,
@@ -374,6 +381,10 @@ def test_create_workflow_run_uses_draft_and_template_context():
     assert create_kwargs["initial_context"] == {
         "name": "draft",
         "draft_only": "kept",
+        "called_number": "+15550001111",
+        "caller_number": "+15550002222",
+        "synchronize_tenant": "trusted-tenant",
+        "synchronize_call": "trusted-call",
         "direction": "inbound",
     }
     assert create_kwargs["call_type"] == CallType.INBOUND

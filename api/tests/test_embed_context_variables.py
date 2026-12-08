@@ -62,6 +62,10 @@ def test_reserved_keys_are_dropped():
             "provider": "twilio",
             "runtime_configuration": {"llm_model": "evil"},
             "mps_correlation_id": "visitor-controlled",
+            "called_number": "+15550001111",
+            "caller_number": "+15550002222",
+            "synchronize_tenant": "visitor-controlled",
+            "synchronize_call": "visitor-controlled",
             "customer_name": "Ada",
         }
     )

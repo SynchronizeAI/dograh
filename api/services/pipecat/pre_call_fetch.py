@@ -5,6 +5,7 @@ call context with data from external systems (CRM, ERP, etc.).
 """
 
 import asyncio
+import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 
@@ -46,6 +47,7 @@ class PreCallFetchResult:
     speech_terms: Any = None
     speech_general: dict[str, str] = field(default_factory=dict)
     outcome: str = "unavailable"
+    elapsed_ms: int = 0
 
 
 def _extract_beside_context(response_data: dict, key: str) -> Any:
@@ -181,6 +183,12 @@ async def execute_pre_call_fetch_result(
             )
 
     logger.info(f"Pre-call fetch: POST {redact_failure_message(url)}")
+    started_at = time.monotonic()
+
+    def _result(**values) -> PreCallFetchResult:
+        return PreCallFetchResult(
+            elapsed_ms=round((time.monotonic() - started_at) * 1000), **values
+        )
 
     try:
         async with httpx.AsyncClient(timeout=PRE_CALL_FETCH_TIMEOUT_SECONDS) as client:
@@ -207,7 +215,7 @@ async def execute_pre_call_fetch_result(
                         organization_id=organization_id,
                         workflow_id=workflow_id,
                     )
-                    return PreCallFetchResult()
+                    return _result()
 
                 # Extract the variables to merge into initial_context. Prefers
                 # the canonical `initial_context` key, falling back to the
@@ -218,7 +226,7 @@ async def execute_pre_call_fetch_result(
                     f"Pre-call fetch: success ({response.status_code}), "
                     f"initial_context keys: {list(initial_context_vars.keys())}"
                 )
-                return PreCallFetchResult(
+                return _result(
                     initial_context=initial_context_vars,
                     model_overrides=_extract_beside_context(
                         response_data, "model_overrides"
@@ -240,7 +248,7 @@ async def execute_pre_call_fetch_result(
                     organization_id=organization_id,
                     workflow_id=workflow_id,
                 )
-                return PreCallFetchResult()
+                return _result()
 
     except httpx.TimeoutException as e:
         log_failure(
@@ -253,7 +261,7 @@ async def execute_pre_call_fetch_result(
             organization_id=organization_id,
             workflow_id=workflow_id,
         )
-        return PreCallFetchResult()
+        return _result()
     except httpx.RequestError as e:
         log_failure(
             classify_exception(
@@ -265,7 +273,7 @@ async def execute_pre_call_fetch_result(
             organization_id=organization_id,
             workflow_id=workflow_id,
         )
-        return PreCallFetchResult()
+        return _result()
     except Exception as e:
         log_failure(
             classify_exception(
@@ -277,7 +285,7 @@ async def execute_pre_call_fetch_result(
             organization_id=organization_id,
             workflow_id=workflow_id,
         )
-        return PreCallFetchResult()
+        return _result()
 
 
 def start_pre_call_fetch(

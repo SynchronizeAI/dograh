@@ -13,6 +13,7 @@ from api.services.observability.call_events.configuration import CallEventsSetti
 from api.services.observability.call_events.recorder import CallEventRecorder
 from api.services.pipecat.in_memory_buffers import InMemoryLogsBuffer
 from api.services.pipecat.realtime_feedback_observer import RealtimeFeedbackObserver
+from api.services.pipecat.run_pipeline import _register_latency_log_handlers
 
 
 class Publisher(BaseObject):
@@ -20,6 +21,22 @@ class Publisher(BaseObject):
         super().__init__()
         for name in names:
             self._register_event_handler(name)
+
+
+async def test_latency_handlers_write_breakdown_and_first_speech_to_run_logs():
+    latency = Publisher(["on_latency_breakdown", "on_first_bot_speech_latency"])
+    logs = InMemoryLogsBuffer(workflow_run_id=42)
+    _register_latency_log_handlers(latency, logs)
+    breakdown = SimpleNamespace(model_dump=lambda: {"total_secs": 1.25})
+
+    await latency._call_event_handler("on_latency_breakdown", breakdown)
+    await latency._call_event_handler("on_first_bot_speech_latency", 0.4)
+    await latency.cleanup()
+
+    assert [event["payload"] for event in logs.get_events()] == [
+        {"stage": "latency_breakdown", "breakdown": {"total_secs": 1.25}},
+        {"stage": "first_bot_speech_latency", "latency_seconds": 0.4},
+    ]
 
 
 async def test_session_drains_callbacks_finishes_once_and_does_not_persist(monkeypatch):

@@ -192,9 +192,15 @@ def test_registry_has_no_provider_specific_tts_fallback_fields():
         assert not any(field.startswith("fallback_") for field in cls.model_fields)
 
 
-def test_agent_runtime_visit_description_records_tts_fallback():
+def test_agent_runtime_visit_description_records_engine_and_fallback_metrics(
+    monkeypatch,
+):
+    monkeypatch.setenv("ENGINE_BUILD", "abc123")
     runtime = AgentRuntime.__new__(AgentRuntime)
     runtime.tts = SimpleNamespace(fallback_metrics={"switched": 1})
+    runtime.stt = SimpleNamespace(
+        fallback_metrics={"switched": 1, "backup_unavailable": 1}
+    )
     runtime.llm = SimpleNamespace()
     runtime.visit_id = "v1"
     runtime.workflow_id = 1
@@ -208,6 +214,13 @@ def test_agent_runtime_visit_description_records_tts_fallback():
     runtime.current_node = None
     description = runtime.describe()
     assert description["tts_fallback_metrics"] == {"switched": 1}
+    assert description["stt_fallback_metrics"] == {
+        "switched": 1,
+        "backup_unavailable": 1,
+    }
+    assert description["engine_build"] == "abc123"
+    monkeypatch.delenv("ENGINE_BUILD")
+    assert "engine_build" not in runtime.describe()
 
 
 @pytest.mark.asyncio

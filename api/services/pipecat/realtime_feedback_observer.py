@@ -122,7 +122,7 @@ class RealtimeFeedbackObserver(BaseObserver):
         self._selected_visit = selected_visit
         self._call_event_recorder = call_event_recorder
         self._frames_seen: set[int] = set()
-        self._turn_stages: set[tuple[int, str]] = set()
+        self._turn_stages: set[tuple[int, str, object]] = set()
         self._pending_llm_first_token: tuple[int, str] | None = None
         self._spec_pending = False
         self._spec_turn: int | None = None
@@ -134,7 +134,8 @@ class RealtimeFeedbackObserver(BaseObserver):
         turn_id = self._logs_buffer.current_turn if turn is None else turn
         if turn_id is None:
             return
-        key = (turn_id, stage)
+        request = details.get("request_id")
+        key = (turn_id, stage, request)
         if key in self._turn_stages:
             return
         self._turn_stages.add(key)
@@ -335,28 +336,22 @@ class RealtimeFeedbackObserver(BaseObserver):
 
         logger.trace(f"{self} Received Frame: {frame} Direction: {frame_direction}")
 
-        cascade_output = isinstance(
-            getattr(source, "pipeline_worker", None), AgentWorker
-        )
-
         stage = next(
             (name for kind, name in _TURN_STAGE_FRAMES if isinstance(frame, kind)), None
         )
-        if stage and not (
-            cascade_output and stage in {"llm_request", "tts_first_audio"}
-        ):
-            await self.log_turn_stage(stage)
-        if (
-            not cascade_output
-            and isinstance(frame, frames.LLMTextFrame)
-            and frame.text.strip()
-        ):
+        if stage:
+            request = (
+                getattr(frame, "context_id", None)
+                if stage == "tts_first_audio"
+                else frame.id
+            )
+            await self.log_turn_stage(stage, request_id=request)
+        if isinstance(frame, frames.LLMTextFrame) and frame.text.strip():
             self._remember_llm_first_token()
         if isinstance(frame, BotStartedSpeakingFrame):
             await self._commit_llm_first_token()
-        if not cascade_output and (
-            isinstance(frame, TTSSpeakFrame)
-            or (isinstance(frame, frames.AggregatedTextFrame) and frame.will_be_spoken)
+        if isinstance(frame, TTSSpeakFrame) or (
+            isinstance(frame, frames.AggregatedTextFrame) and frame.will_be_spoken
         ):
             await self.log_turn_stage("first_sentence_complete")
             await self.log_turn_stage("tts_request")
@@ -452,7 +447,7 @@ class RealtimeFeedbackObserver(BaseObserver):
         # with its stage. Unrecognised processors are dropped: an unlabelled
         # measurement is worse than a missing one.
         elif isinstance(frame, MetricsFrame):
-            for metric_data in frame.data:
+            for index, metric_data in enumerate(frame.data):
                 saved = getattr(metric_data, "speculation_saved_s", None)
                 if saved is not None:
                     await log_speculation(
@@ -475,6 +470,10 @@ class RealtimeFeedbackObserver(BaseObserver):
                 elif isinstance(metric_data, LLMUsageMetricsData):
                     await self.log_turn_stage(
                         "llm_cache_usage",
+                        request_id=f"{frame.id}:{index}",
+                        processor=str(metric_data.processor),
+                        prompt_tokens=metric_data.value.prompt_tokens,
+                        completion_tokens=metric_data.value.completion_tokens,
                         cache_read_input_tokens=metric_data.value.cache_read_input_tokens,
                         cache_creation_input_tokens=metric_data.value.cache_creation_input_tokens,
                     )

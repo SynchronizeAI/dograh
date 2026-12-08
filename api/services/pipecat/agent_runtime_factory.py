@@ -274,6 +274,7 @@ class AgentRuntimeFactory:
         runtime.inference_llm = llm
         runtime.variable_extraction_llm = variable_extraction_llm
         runtime.tts = tts
+        runtime.stt = self._stt
         runtime.recording_router = recording_router
         runtime.user_config = user_config
         runtime.runtime_configuration = {

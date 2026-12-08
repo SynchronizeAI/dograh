@@ -1102,7 +1102,6 @@ async def _run_pipeline_impl(
         # Voice calls hand final extraction to the completion worker after hangup.
         defer_final_extraction=True,
     )
-    engine.active_agent.stt = stt
 
     # Create pipeline components
     audio_buffer, context = create_pipeline_components(audio_config)

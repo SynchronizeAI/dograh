@@ -519,8 +519,17 @@ async def test_spoken_aggregated_sentence_marks_first_sentence_and_tts_request()
     assert all(event["turn"] == 4 and event["timestamp"] for event in events)
 
 
-@pytest.mark.asyncio
-async def test_cascade_response_stages_are_logged_per_request():
+RESPONSE_STAGES = {
+    "llm_request",
+    "llm_first_token",
+    "first_sentence_complete",
+    "tts_request",
+    "tts_first_audio",
+    "audio_out",
+}
+
+
+def _cascade_observer():
     logs = InMemoryLogsBuffer(workflow_run_id=123)
     coordinator = TranscriptLogCoordinator(logs)
     turn_observer = _FakeAggregator()
@@ -530,6 +539,21 @@ async def test_cascade_response_stages_are_logged_per_request():
     register_turn_log_handlers(coordinator, user, assistant, observer)
     call_source = SimpleNamespace(pipeline_worker=SimpleNamespace())
     child_source = SimpleNamespace(pipeline_worker=object.__new__(AgentWorker))
+    return logs, turn_observer, observer, call_source, child_source
+
+
+def _response_stage_events(logs):
+    return [
+        event
+        for event in logs.get_events()
+        if event["type"] == "rtf-turn-latency"
+        and event["payload"]["stage"] in RESPONSE_STAGES
+    ]
+
+
+@pytest.mark.asyncio
+async def test_unattributed_cascade_response_stages_are_skipped():
+    logs, turn_observer, observer, call_source, child_source = _cascade_observer()
 
     await turn_observer.handlers["on_turn_started"](turn_observer, 1)
     await observer.on_push_frame(
@@ -548,41 +572,68 @@ async def test_cascade_response_stages_are_logged_per_request():
         LLMTextFrame("The previous answer."),
         sentence,
         TTSSpeakFrame("The previous answer.", append_to_context=False),
-        TTSAudioRawFrame(b"\x00\x00", 16000, 1),
+        TTSAudioRawFrame(b"\x00\x00", 16000, 1, context_id="tts-1"),
         BotStartedSpeakingFrame(),
     ):
         await observer.on_push_frame(
-            _frame_pushed(
-                frame,
-                FrameDirection.DOWNSTREAM,
-                source=child_source,
-            )
+            _frame_pushed(frame, FrameDirection.DOWNSTREAM, source=child_source)
         )
 
     await turn_observer.handlers["on_bot_started_speaking"](turn_observer, 1, None)
 
-    stage_events = [
-        event
-        for event in logs.get_events()
-        if event["type"] == "rtf-turn-latency"
-        and event["payload"]["stage"]
-        in {
-            "llm_request",
-            "llm_first_token",
-            "first_sentence_complete",
-            "tts_request",
-            "tts_first_audio",
-            "audio_out",
-        }
-    ]
-    assert [(event["payload"]["stage"], event["turn"]) for event in stage_events] == [
+    assert [
+        (event["payload"]["stage"], event["turn"])
+        for event in _response_stage_events(logs)
+    ] == [
         ("llm_request", 1),
-        ("llm_request", 2),
-        ("first_sentence_complete", 2),
-        ("tts_request", 2),
-        ("tts_first_audio", 2),
-        ("llm_first_token", 2),
         ("audio_out", 1),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cascade_response_stages_of_the_current_turn_are_logged_per_request():
+    logs, turn_observer, observer, call_source, child_source = _cascade_observer()
+    first = LLMContextFrame(LLMContext())
+    follow_up = LLMContextFrame(LLMContext())
+
+    await turn_observer.handlers["on_turn_started"](turn_observer, 1)
+    await observer.on_push_frame(
+        _frame_pushed(first, FrameDirection.DOWNSTREAM, source=call_source)
+    )
+    sentence = AggregatedTextFrame("Let me check.", "sentence")
+    sentence.will_be_spoken = True
+    for frame in (
+        LLMTextFrame("Let me check."),
+        sentence,
+        TTSAudioRawFrame(b"\x00\x00", 16000, 1, context_id="tts-1"),
+        BotStartedSpeakingFrame(),
+        follow_up,
+        TTSAudioRawFrame(b"\x00\x00", 16000, 1, context_id="tts-2"),
+    ):
+        await observer.on_push_frame(
+            _frame_pushed(frame, FrameDirection.DOWNSTREAM, source=child_source)
+        )
+
+    events = _response_stage_events(logs)
+    assert {event["turn"] for event in events} == {1}
+    by_stage = {}
+    for event in events:
+        by_stage.setdefault(event["payload"]["stage"], []).append(event["payload"])
+    assert {stage: len(payloads) for stage, payloads in by_stage.items()} == {
+        "llm_request": 2,
+        "llm_first_token": 1,
+        "first_sentence_complete": 1,
+        "tts_request": 1,
+        "tts_first_audio": 2,
+    }
+    assert [payload["request_id"] for payload in by_stage["llm_request"]] == [
+        first.id,
+        follow_up.id,
+    ]
+    assert by_stage["llm_first_token"][0]["request_id"] == first.id
+    assert [payload["tts_context_id"] for payload in by_stage["tts_first_audio"]] == [
+        "tts-1",
+        "tts-2",
     ]
 
 
@@ -955,17 +1006,19 @@ async def test_turn_latency_records_llm_prompt_cache_usage():
         cache_creation_input_tokens=0,
     )
 
-    metrics_frame = MetricsFrame(
-        data=[
-            LLMUsageMetricsData(
-                processor="DograhAnthropicLLMService#0",
-                model="claude-haiku-5-5",
-                value=usage,
-            )
-        ]
-    )
     await observer.on_push_frame(
-        _frame_pushed(metrics_frame, FrameDirection.DOWNSTREAM)
+        _frame_pushed(
+            MetricsFrame(
+                data=[
+                    LLMUsageMetricsData(
+                        processor="DograhAnthropicLLMService#0",
+                        model="claude-haiku-5-5",
+                        value=usage,
+                    )
+                ]
+            ),
+            FrameDirection.DOWNSTREAM,
+        )
     )
 
     [event] = logs.get_events()
@@ -973,7 +1026,6 @@ async def test_turn_latency_records_llm_prompt_cache_usage():
     assert event["turn"] == 1
     assert event["payload"] == {
         "stage": "llm_cache_usage",
-        "request_id": f"{metrics_frame.id}:0",
         "processor": "DograhAnthropicLLMService#0",
         "prompt_tokens": 100,
         "completion_tokens": 5,
@@ -987,9 +1039,11 @@ async def test_two_llm_requests_log_two_usage_records_with_token_fields():
     logs = InMemoryLogsBuffer(workflow_run_id=1)
     logs.set_current_turn(3)
     observer = RealtimeFeedbackObserver(ws_sender=None, logs_buffer=logs)
+    request_frames = []
     for prompt_tokens in (100, 45):
+        request_frames.append(LLMContextFrame(LLMContext()))
         await observer.on_push_frame(
-            _frame_pushed(LLMContextFrame(LLMContext()), FrameDirection.DOWNSTREAM)
+            _frame_pushed(request_frames[-1], FrameDirection.DOWNSTREAM)
         )
         usage = LLMTokenUsage(
             prompt_tokens=prompt_tokens,
@@ -1021,7 +1075,11 @@ async def test_two_llm_requests_log_two_usage_records_with_token_fields():
         event for event in events if event["payload"]["stage"] == "llm_cache_usage"
     ]
     assert len(requests) == len(usages) == 2
-    assert len({event["payload"]["request_id"] for event in requests}) == 2
+    request_ids = [frame.id for frame in request_frames]
+    assert len(set(request_ids)) == 2
+    assert [event["payload"]["request_id"] for event in requests] == request_ids
+    assert [event["payload"]["request_id"] for event in usages] == request_ids
+    assert all(event["turn"] == 3 for event in requests + usages)
     assert [event["payload"]["prompt_tokens"] for event in usages] == [100, 45]
     assert all(
         event["payload"]["processor"] == "DograhAnthropicLLMService#0"
@@ -1030,3 +1088,42 @@ async def test_two_llm_requests_log_two_usage_records_with_token_fields():
         and event["payload"]["cache_creation_input_tokens"] == 2
         for event in usages
     )
+
+
+@pytest.mark.asyncio
+async def test_usage_arriving_after_the_next_turn_starts_stays_with_its_request():
+    logs = InMemoryLogsBuffer(workflow_run_id=1)
+    logs.set_current_turn(3)
+    observer = RealtimeFeedbackObserver(ws_sender=None, logs_buffer=logs)
+    request = LLMContextFrame(LLMContext())
+    await observer.on_push_frame(_frame_pushed(request, FrameDirection.DOWNSTREAM))
+    logs.set_current_turn(4)
+
+    await observer.on_push_frame(
+        _frame_pushed(
+            MetricsFrame(
+                data=[
+                    LLMUsageMetricsData(
+                        processor="DograhAnthropicLLMService#0",
+                        model="claude-haiku-5-5",
+                        value=LLMTokenUsage(
+                            prompt_tokens=10,
+                            completion_tokens=2,
+                            total_tokens=12,
+                            cache_read_input_tokens=0,
+                            cache_creation_input_tokens=0,
+                        ),
+                    )
+                ]
+            ),
+            FrameDirection.DOWNSTREAM,
+        )
+    )
+
+    [usage] = [
+        event
+        for event in logs.get_events()
+        if event["payload"]["stage"] == "llm_cache_usage"
+    ]
+    assert usage["turn"] == 3
+    assert usage["payload"]["request_id"] == request.id

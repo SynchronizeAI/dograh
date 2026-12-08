@@ -186,7 +186,7 @@ def test_suppressed_envelopes_require_the_complete_closing_name(
         ("Ok. {}", "Ok."),
         (
             "The function end_call{} finishes the session.",
-            "The function end_call finishes the session.",
+            "The function finishes the session.",
         ),
         ('# (No words spoken)\n{\n  "unknown": {}', ""),
         ("It is called `end_call`.", "It is called ."),
@@ -199,6 +199,48 @@ def test_control_text_is_not_spoken_at_any_split(text, expected):
         assert calls == [], (split, calls)
     speech, calls = parse(list(text))
     assert (normalized(speech), calls) == (expected, [])
+
+
+@pytest.mark.parametrize("particle", ["로", "를", "을", "가", "이", "는"])
+def test_tool_identifier_with_korean_particle_is_suppressed(particle):
+    tools = {"record_answer_ko": {"type": "object", "properties": {}}}
+    text = f"확인 후 record_answer_ko{particle} 저장할게요."
+    expected = "확인 후 저장할게요."
+    for split in range(len(text) + 1):
+        speech, calls = parse([text[:split], text[split:]], tools=tools)
+        assert normalized(speech) == expected, (split, speech)
+        assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            '확인했습니다. <function_calls><invoke name="record_answer_ko">'
+            '<parameter name="answer">내부 답변</parameter></invoke>'
+            "</function_calls> 계속 진행하겠습니다.",
+            "확인했습니다. 계속 진행하겠습니다.",
+        ),
+        (
+            'Please continue <invoke name="record_answer_ko">secret'
+            "</invoke> when ready.",
+            "Please continue when ready.",
+        ),
+    ],
+)
+def test_tool_markup_is_suppressed_at_any_split(text, expected):
+    for split in range(len(text) + 1):
+        speech, calls = parse([text[:split], text[split:]])
+        assert normalized(speech) == expected, (split, speech)
+        assert calls == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["안녕하세요, 오늘 도와드릴게요.", "Hello, how can I help today?"],
+)
+def test_ordinary_korean_and_english_sentences_are_unchanged(text):
+    assert parse(list(text)) == (text, [])
 
 
 @pytest.mark.parametrize(
@@ -321,8 +363,6 @@ def test_thought_scaffolding_is_never_spoken_or_executed(text):
 @pytest.mark.parametrize(
     "text",
     [
-        "The function name is end_call.",
-        "Do not invoke end_call yet.",
         "I thought you wanted a callback.",
         "I had a thought: call tomorrow.",
         "Agent: How can I help?",
@@ -339,6 +379,16 @@ def test_thought_scaffolding_is_never_spoken_or_executed(text):
 def test_ordinary_prose_is_preserved(text, spoken_output):
     assert parse(list(text), spoken_output=spoken_output) == (text, [])
     assert parse([text], spoken_output=spoken_output) == (text, [])
+
+
+@pytest.mark.parametrize(
+    "text", ["The function name is end_call.", "Do not invoke end_call yet."]
+)
+def test_registered_tool_identifiers_are_suppressed_anywhere(text):
+    for split in range(len(text) + 1):
+        speech, calls = parse([text[:split], text[split:]])
+        assert "end_call" not in speech, (split, speech)
+        assert calls == []
 
 
 @pytest.mark.parametrize(

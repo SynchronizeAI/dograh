@@ -92,31 +92,33 @@ def _envelope_text(obj: dict) -> str | None:
     return text if isinstance(text, str) else None
 
 
-_REASONING_NAMES = ("think", "thinking", "thought")
+_TAG_NAMES = "think thinking thought invoke function_calls parameter".split()
 _REASONING_TAG = re.compile(r"<(/?)(think|thinking|thought)(?=[\s>/]|$)", re.IGNORECASE)
 
 
 def _may_open_guarded_tag(lowered: str) -> bool:
-    """Whether text starting with "<" could still grow into a guarded tag.
-
-    Such text is held back until the tag is complete or ruled out, so "<" is
-    released as speech only once the opener cannot become a tool call, a
-    special token or a reasoning block.
-    """
+    """Whether a partial opener could still become a guarded tag."""
     if any(prefix.startswith(lowered) for prefix in ("<call:", "<|")):
         return True
+    if ">" in lowered:
+        return False
     name = lowered[2:] if lowered.startswith("</") else lowered[1:]
-    return any(candidate.startswith(name) for candidate in _REASONING_NAMES)
+    if name[:1].isspace():
+        return False
+    name = name.split(maxsplit=1)[0] if name else ""
+    return any(candidate.startswith(name) for candidate in _TAG_NAMES)
 
 
 # Underscored names are never words; trailing segments such as ":null" or
 # "_0.25" belong to the same token.
 _IDENTIFIER = re.compile(
     r"[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]*(?:[.:-][A-Za-z0-9_]+)*[.:]?"
+    r"(?:로|를|을|가|이|는)?"
 )
 _HEADING = re.compile(r"#{1,6}[ \t]")
 _RULE = re.compile(r"(?:-{3,}|_{3,}|\*{3,})[ \t]*(?:\n|$)")
 _NO_THOUGHT = re.compile(r"(?:no|non)-thought")
+_TOOL_TAG = re.compile(r"<(/?)(function_calls?|invoke|parameter)\b[^>]*>", re.I)
 _INVISIBLE = "\ufeff\u200b\u2060"
 
 
@@ -160,7 +162,7 @@ class SpokenToolCallGuard:
             "|".join(re.escape(name) for name in sorted(schemas, key=len, reverse=True))
             or r"(?!)"
         )
-        delimiter = r"(?=$|[\s{}!?<>`]|\.(?=\s|$))"
+        delimiter = r"(?=$|[\s{}!?<>`,;:)\]\*]|\.(?=\s|$))"
         # Prefer exact advertised names, including punctuation. The generic
         # fallback only suppresses unavailable namespace calls; it cannot run
         # them because _record still requires the advertised schema.
@@ -169,7 +171,8 @@ class SpokenToolCallGuard:
             rf"(?:[\w-]+:)?default_api[:.]({control_names}){delimiter}"
         )
         self._xml_call = re.compile(rf"<call:default_api:({control_names})\s*/>")
-        self._bare_tool = re.compile(rf"(?:[\w-]+:\s*)?({names}){delimiter}")
+        particle = r"(?:로|를|을|가|이|는)?"
+        self._bare_tool = re.compile(rf"(?:[\w-]+:\s*)?({names}){particle}{delimiter}")
         self._bare_call = re.compile(
             rf"(?:[\w-]+:\s*)?({names})\s*(\{{.*\}})?\.?", re.DOTALL
         )
@@ -510,6 +513,12 @@ class SpokenToolCallGuard:
             elif text.startswith("<"):
                 if not final and _may_open_guarded_tag(text.lower()):
                     break
+                tool_tag = _TOOL_TAG.match(text)
+                if tool_tag:
+                    if not tool_tag[1] and not tool_tag[0].endswith("/>"):
+                        self._suppressed_tag_close = f"</{tool_tag[2].lower()}"
+                    self._buffer = text[tool_tag.end() :]
+                    continue
                 if text.startswith("<|"):
                     close = text.find("|>", 2)
                     if close < 0 and not final and len(text) < 66:
@@ -614,13 +623,15 @@ class SpokenToolCallGuard:
                     self._buffer = suffix
                     continue
 
-            if self._spoken_output and self._at_boundary:
-                identifier = _IDENTIFIER.match(text)
+            if self._spoken_output:
+                identifier = self._bare_tool.match(text)
+                if self._at_boundary and not identifier:
+                    identifier = _IDENTIFIER.match(text)
                 if identifier and not identifier[0].endswith(":"):
                     after = text[identifier.end() : identifier.end() + 1]
                     if not after and not final:
                         break
-                    if not after or after.isspace() or after in ",;!?)]*`":
+                    if not after or after.isspace() or after in ",;.!?)]*`{}":
                         self._suppressed("identifier")
                         self._buffer = text[identifier.end() :]
                         continue

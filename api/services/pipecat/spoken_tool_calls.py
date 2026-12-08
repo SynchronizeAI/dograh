@@ -3,12 +3,40 @@
 import asyncio
 import json
 import uuid
+from dataclasses import replace
 
 from loguru import logger
+import pipecat.frames.frames as frames
+from pipecat.processors.filters.spoken_text_processor import SpokenTextProcessor
 
 from api.services.pipecat.spoken_tool_call_guard import SpokenToolCallGuard
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.services.llm_service import FunctionCallFromLLM, FunctionCallRunnerItem
+
+
+class SpokenToolCallSpeechProcessor(SpokenTextProcessor):
+    def __init__(self, llm):
+        super().__init__()
+        self._schemas = {name: {} for name in llm._functions if name}
+        self._guard = self._last_text_frame = None
+
+    async def process_frame(self, frame, direction):
+        if isinstance(frame, frames.LLMFullResponseStartFrame):
+            self._guard = SpokenToolCallGuard(self._schemas)
+        elif isinstance(frame, frames.LLMTextFrame) and self._guard:
+            self._last_text_frame = frame
+            text = self._guard.feed(frame.text)
+            if not text:
+                return
+            frame = replace(frame, text=text)
+        elif isinstance(frame, frames.LLMFullResponseEndFrame) and self._guard:
+            tail = self._guard.finish()
+            if tail and self._last_text_frame:
+                await super().process_frame(
+                    replace(self._last_text_frame, text=tail), direction
+                )
+            self._guard = self._last_text_frame = None
+        await super().process_frame(frame, direction)
 
 
 class SpokenToolCallMixin:

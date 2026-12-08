@@ -34,6 +34,7 @@ from api.services.pipecat.realtime_feedback_observer import (
     register_turn_log_handlers,
 )
 from api.services.pipecat.spoken_tool_call_guard import SpokenToolCallGuard
+from api.services.pipecat.spoken_tool_calls import SpokenToolCallSpeechProcessor
 from api.services.pipecat.transcript_log_coordinator import TranscriptLogCoordinator
 
 
@@ -204,6 +205,36 @@ async def test_speech_context_and_persisted_transcript_agree(
     finally:
         await pipeline.cleanup()
     assert not tasks.current_tasks()
+
+
+@pytest.mark.asyncio
+async def test_claude_haiku_text_uses_shared_voice_guard():
+    claude = SimpleNamespace(
+        _functions={"record_answer_ko": object()},
+        _settings=SimpleNamespace(model="claude-haiku-5-5"),
+    )
+    tts = OfflineTTS("sentence", token_streaming=False)
+    await run_test(
+        Pipeline(
+            [
+                SpokenToolCallSpeechProcessor(claude),
+                tts,
+                LLMAssistantAggregator(LLMContext()),
+            ]
+        ),
+        frames_to_send=[
+            LLMFullResponseStartFrame(),
+            LLMTextFrame(
+                '안녕하세요. <function_calls><invoke name="record_answer_ko">'
+                '<parameter name="answer">내부 답변</parameter></invoke>'
+                "</function_calls> 확인했습니다."
+            ),
+            LLMFullResponseEndFrame(),
+            SleepFrame(sleep=0.05),
+        ],
+        expected_down_frames=None,
+    )
+    assert normalized(" ".join(tts.requests)) == "안녕하세요. 확인했습니다."
 
 
 def test_advertised_tool_fixture_can_recover_a_complete_valid_call():

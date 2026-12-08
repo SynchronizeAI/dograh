@@ -29,6 +29,9 @@ MAX_TOTAL_BYTES = 8192
 _TEMPLATE_NAME_PATTERN = re.compile(r"^[^.\s|{}]+$")
 
 _INVALID = object()
+_EMBED_ONLY_RESERVED_CONTEXT_KEYS = frozenset(
+    {"called_number", "caller_number", "synchronize_tenant", "synchronize_call"}
+)
 
 
 def _clean_value(value: Any) -> Any:
@@ -61,7 +64,7 @@ def sanitize_embed_context_variables(raw: dict[str, Any] | None) -> dict[str, An
             not name
             or len(name) > MAX_KEY_LENGTH
             or _TEMPLATE_NAME_PATTERN.fullmatch(name) is None
-            or name in RESERVED_INITIAL_CONTEXT_KEYS
+            or name in RESERVED_INITIAL_CONTEXT_KEYS | _EMBED_ONLY_RESERVED_CONTEXT_KEYS
         ):
             dropped.append(str(key))
             continue

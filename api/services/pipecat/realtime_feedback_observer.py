@@ -122,26 +122,46 @@ class RealtimeFeedbackObserver(BaseObserver):
         self._selected_visit = selected_visit
         self._call_event_recorder = call_event_recorder
         self._frames_seen: set[int] = set()
-        self._turn_stages: set[tuple[int, str]] = set()
-        self._pending_llm_first_token: tuple[int, str] | None = None
+        self._turn_stages: set[tuple[int, str, object, object]] = set()
+        self._llm_request: tuple[int, int] | None = None
+        self._pending_llm_first_token: tuple[int, str, int | None] | None = None
         self._spec_pending = False
         self._spec_turn: int | None = None
 
-    async def log_turn_stage(self, stage: str, **details: str | int | None) -> None:
+    async def log_turn_stage(
+        self, stage: str, *, once: bool = True, **details: str | int | None
+    ) -> None:
         if self._logs_buffer is None:
             return
         timestamp, turn = details.pop("timestamp", None), details.pop("turn", None)
         turn_id = self._logs_buffer.current_turn if turn is None else turn
         if turn_id is None:
             return
-        key = (turn_id, stage)
-        if key in self._turn_stages:
-            return
-        self._turn_stages.add(key)
+        if once:
+            key = (
+                turn_id,
+                stage,
+                details.get("request_id"),
+                details.get("tts_context_id"),
+            )
+            if key in self._turn_stages:
+                return
+            self._turn_stages.add(key)
+        payload = {name: v for name, v in details.items() if v is not None}
         await self._append_to_buffer(
-            {"type": "rtf-turn-latency", "payload": {"stage": stage, **details}},
+            {"type": "rtf-turn-latency", "payload": {"stage": stage, **payload}},
             timestamp=timestamp,
             turn=turn_id,
+        )
+
+    def _answers_current_turn(self, source) -> bool:
+        if not isinstance(getattr(source, "pipeline_worker", None), AgentWorker):
+            return True
+        turn = self._logs_buffer.current_turn if self._logs_buffer is not None else None
+        return (
+            turn is not None
+            and self._llm_request is not None
+            and self._llm_request[0] == turn
         )
 
     async def _log_speculation_stage(self, stage, turn, **payload):
@@ -159,17 +179,21 @@ class RealtimeFeedbackObserver(BaseObserver):
             self._pending_llm_first_token is None
             or self._pending_llm_first_token[0] != turn
         ):
+            request = self._llm_request
             self._pending_llm_first_token = (
                 turn,
                 datetime.now(UTC).isoformat(timespec="milliseconds"),
+                request[1] if request and request[0] == turn else None,
             )
 
     async def _commit_llm_first_token(self) -> None:
         if self._pending_llm_first_token is None:
             return
-        turn, timestamp = self._pending_llm_first_token
+        turn, timestamp, request_id = self._pending_llm_first_token
         self._pending_llm_first_token = None
-        await self.log_turn_stage("llm_first_token", timestamp=timestamp, turn=turn)
+        await self.log_turn_stage(
+            "llm_first_token", timestamp=timestamp, turn=turn, request_id=request_id
+        )
 
     async def log_speech(self, text: str):
         """Persist speech that is intentionally excluded from assistant context."""
@@ -335,26 +359,29 @@ class RealtimeFeedbackObserver(BaseObserver):
 
         logger.trace(f"{self} Received Frame: {frame} Direction: {frame_direction}")
 
-        cascade_output = isinstance(
-            getattr(source, "pipeline_worker", None), AgentWorker
-        )
-
+        answers_current_turn = self._answers_current_turn(source)
         stage = next(
             (name for kind, name in _TURN_STAGE_FRAMES if isinstance(frame, kind)), None
         )
-        if stage and not (
-            cascade_output and stage in {"llm_request", "tts_first_audio"}
-        ):
-            await self.log_turn_stage(stage)
+        if stage == "caller_stop" or (stage and answers_current_turn):
+            details = {}
+            if stage == "llm_request":
+                details["request_id"] = frame.id
+                turn = self._logs_buffer.current_turn if self._logs_buffer else None
+                if turn is not None:
+                    self._llm_request = (turn, frame.id)
+            elif stage == "tts_first_audio":
+                details["tts_context_id"] = getattr(frame, "context_id", None)
+            await self.log_turn_stage(stage, **details)
         if (
-            not cascade_output
+            answers_current_turn
             and isinstance(frame, frames.LLMTextFrame)
             and frame.text.strip()
         ):
             self._remember_llm_first_token()
         if isinstance(frame, BotStartedSpeakingFrame):
             await self._commit_llm_first_token()
-        if not cascade_output and (
+        if answers_current_turn and (
             isinstance(frame, TTSSpeakFrame)
             or (isinstance(frame, frames.AggregatedTextFrame) and frame.will_be_spoken)
         ):
@@ -473,8 +500,15 @@ class RealtimeFeedbackObserver(BaseObserver):
                             )
                         )
                 elif isinstance(metric_data, LLMUsageMetricsData):
+                    request = self._llm_request
                     await self.log_turn_stage(
                         "llm_cache_usage",
+                        once=False,
+                        turn=request[0] if request else None,
+                        request_id=request[1] if request else None,
+                        processor=str(metric_data.processor),
+                        prompt_tokens=metric_data.value.prompt_tokens,
+                        completion_tokens=metric_data.value.completion_tokens,
                         cache_read_input_tokens=metric_data.value.cache_read_input_tokens,
                         cache_creation_input_tokens=metric_data.value.cache_creation_input_tokens,
                     )

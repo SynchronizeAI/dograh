@@ -204,9 +204,14 @@ async def test_rings_until_the_fetch_settles_then_builds_the_agent_from_it(
         run_model_configuration=RUN_CONFIG,
         fetched=fetched,
     )
-    call.engine.record_context.assert_called_once_with(
-        {"pre_call_fetch_outcome": "completed"}
-    )
+    assert call.engine.record_context.call_count == 2
+    pre_call = call.engine.record_context.call_args_list[0].args[0]["pre_call"]
+    assert pre_call["outcome"] == "completed"
+    assert pre_call["elapsed_ms"] == 0
+    assert isinstance(pre_call["waited_ms"], int) and pre_call["waited_ms"] >= 0
+    assert call.engine.record_context.call_args_list[1].args[0] == {
+        "pre_call_fetch_outcome": "completed"
+    }
     call.persist.assert_awaited_once()
     assert call.persist.await_args.kwargs["initial_context"]["customer"] == "after"
     call.engine.start_initial_agent.assert_awaited_once()
@@ -320,6 +325,10 @@ async def test_a_fetch_that_already_settled_does_not_ring(monkeypatch):
     await asyncio.wait_for(connected, 1)
     assert call.events == [f"finalize:{RUN_CONFIG}"]
     assert call.engine._call_context_vars["customer"] == "after"
+    assert (
+        call.engine.record_context.call_args_list[0].args[0]["pre_call"]["waited_ms"]
+        == 0
+    )
 
 
 @pytest.mark.asyncio

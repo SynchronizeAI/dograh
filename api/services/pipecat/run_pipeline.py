@@ -231,6 +231,23 @@ def _create_user_mute_strategies(engine, answer_supervisor):
     return strategies
 
 
+def _register_latency_log_handlers(observer, logs_buffer):
+    """Persist latency payloads as {stage, breakdown} and {stage, latency_seconds}."""
+
+    async def append(stage, **payload):
+        await logs_buffer.append(
+            {"type": "rtf-turn-latency", "payload": {"stage": stage, **payload}}
+        )
+
+    @observer.event_handler("on_latency_breakdown")
+    async def on_latency_breakdown(_observer, breakdown):
+        await append("latency_breakdown", breakdown=breakdown.model_dump())
+
+    @observer.event_handler("on_first_bot_speech_latency")
+    async def on_first_bot_speech_latency(_observer, latency_seconds):
+        await append("first_bot_speech_latency", latency_seconds=latency_seconds)
+
+
 def _resolve_user_turn_stop_timeout(
     run_configs: dict, *, uses_external_turns: bool
 ) -> float:
@@ -1316,7 +1333,12 @@ async def _run_pipeline_impl(
         audio_config,
         name=call_worker_name,
     )
-    transcript_log_coordinator = TranscriptLogCoordinator(in_memory_logs_buffer)
+    transcript_log_coordinator = TranscriptLogCoordinator(
+        in_memory_logs_buffer,
+        speech_for_turn=lambda: engine.speech_playback.latest_response(
+            engine.active_agent.llm
+        ),
+    )
     if task.turn_tracking_observer is None:
         raise RuntimeError("Transcript logging requires turn tracking to be enabled")
     transcript_log_coordinator.attach_turn_tracking_observer(
@@ -1422,6 +1444,9 @@ async def _run_pipeline_impl(
 
     # Register latency observer to log user-to-bot response latency
     if task.user_bot_latency_observer:
+        _register_latency_log_handlers(
+            task.user_bot_latency_observer, in_memory_logs_buffer
+        )
 
         @task.user_bot_latency_observer.event_handler("on_latency_measured")
         async def on_latency_measured(observer, latency_seconds):

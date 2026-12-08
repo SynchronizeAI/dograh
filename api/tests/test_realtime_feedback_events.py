@@ -90,3 +90,20 @@ def test_transcript_can_include_end_timestamps_without_changing_default_format()
         "[2026-01-01T00:00:06+00:00 -> 2026-01-01T00:00:08+00:00] "
         "user: January fifth\n"
     )
+
+
+def test_bot_text_accepts_playback_outcome_fields():
+    assert build_bot_text_event(
+        text="Interrupted answer",
+        outcome="interrupted",
+        interrupted=True,
+        played_ms=425,
+    ) == {
+        "type": "rtf-bot-text",
+        "payload": {
+            "text": "Interrupted answer",
+            "outcome": "interrupted",
+            "interrupted": True,
+            "played_ms": 425,
+        },
+    }

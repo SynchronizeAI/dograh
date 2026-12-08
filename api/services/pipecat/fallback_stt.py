@@ -123,22 +123,23 @@ class _SwitchOnFirstUnrecoverableError(ServiceSwitcherStrategy):
         self.prepare_switch = None
         self.complete_switch = None
         self.visit_over = None
+        self.backup_unavailable = None
 
     async def handle_error(self, error: ErrorFrame) -> FrameProcessor | None:
         if self._switched or (self.visit_over and self.visit_over()):
             return None
         primary, backup = self.services
-        if (
-            self.active_service is not primary
-            or error.processor is not primary
-            or not backup.is_usable
-        ):
+        if self.active_service is not primary or error.processor is not primary:
             return None
         # A still-usable service's ordinary error is left alone. A connection
         # failure, or a service that has already given up, is the failover.
         if primary.is_usable and not (
             _connection_failure(error) or _assemblyai_rejection(error)
         ):
+            return None
+        if not backup.is_usable:
+            if self.backup_unavailable:
+                self.backup_unavailable()
             return None
         self._switched = True
         try:
@@ -167,6 +168,7 @@ class FallbackSTTService(ServiceSwitcher[_SwitchOnFirstUnrecoverableError]):
         self._visit_ending = False
         self._campaign_handler_registered = False
         self._fallback_metrics: dict[str, int] = {"switched": 0}
+        self._backup_unavailable_logged = False
         self.on_switched = None
         # Registered on the task that pushes the primary's error. The run and
         # organization live in this construction-time context.
@@ -174,6 +176,7 @@ class FallbackSTTService(ServiceSwitcher[_SwitchOnFirstUnrecoverableError]):
         self.strategy.prepare_switch = self._prepare_switch
         self.strategy.complete_switch = self._complete_switch
         self.strategy.visit_over = lambda: self._visit_ending
+        self.strategy.backup_unavailable = self._count_backup_unavailable
         _stop_primary_reconnects(primary)
 
         primary_metadata = failure_metadata_for_processor(primary)
@@ -187,6 +190,11 @@ class FallbackSTTService(ServiceSwitcher[_SwitchOnFirstUnrecoverableError]):
     @property
     def fallback_metrics(self) -> dict:
         return dict(self._fallback_metrics)
+
+    def _count_backup_unavailable(self) -> None:
+        if not self._backup_unavailable_logged:
+            self._backup_unavailable_logged = True
+            self._fallback_metrics["backup_unavailable"] = 1
 
     async def _prepare_switch(self, _error: ErrorFrame) -> None:
         buffer = getattr(self.primary, "_reconnect_audio_buffer", None)

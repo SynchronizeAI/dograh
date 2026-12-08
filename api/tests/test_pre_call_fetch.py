@@ -63,6 +63,7 @@ async def test_hook_keeps_model_overrides_separate_and_sends_stable_run_key(
     assert result.model_overrides == {"tts": {"settings": {"voice": "Alice"}}}
     assert result.speech_terms == "Acme Roofing,Jane Doe"
     assert result.outcome == "completed"
+    assert isinstance(result.elapsed_ms, int) and result.elapsed_ms >= 0
     assert requests[0].headers["Idempotency-Key"] == "dograh-pre-call-51"
     assert b'"workflow_run_id":51' in requests[0].content
 
@@ -107,6 +108,25 @@ async def test_hook_timeout_preserves_best_effort_context_policy(monkeypatch):
     )
     assert result.outcome == "unavailable"
     assert result.model_overrides is None
+    assert isinstance(result.elapsed_ms, int) and result.elapsed_ms >= 0
+
+
+@pytest.mark.asyncio
+async def test_hook_http_failure_records_elapsed_time(monkeypatch):
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(503))
+    )
+    monkeypatch.setattr(service.httpx, "AsyncClient", lambda **kwargs: client)
+    result = await service.execute_pre_call_fetch_result(
+        url="https://hook.example/lookup",
+        credential_uuid=None,
+        call_context_vars={},
+        workflow_id=7,
+        workflow_run_id=51,
+        organization_id=1,
+    )
+    assert result.outcome == "unavailable"
+    assert isinstance(result.elapsed_ms, int) and result.elapsed_ms >= 0
 
 
 @pytest.mark.asyncio

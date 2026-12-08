@@ -11,6 +11,7 @@ from api.services.pipecat.agent_runtime_factory import (
     AgentBuildError,
     AgentRuntimeFactory,
 )
+from api.services.workflow.pipecat_engine import PipecatEngine
 from api.tests.test_model_connections import catalog as catalog_fixture
 from api.tests.test_model_connections import connection, pipeline
 
@@ -99,3 +100,69 @@ async def test_transfer_cannot_use_a_different_dograh_key(catalog, factory):
     assert "unrelated-key" not in str(error.value)
     factory_module.create_llm_service.assert_not_called()
     instance.attach.assert_not_awaited()
+
+
+def _visit_configuration():
+    service = SimpleNamespace(provider="deepgram", model="nova")
+    return SimpleNamespace(
+        llm=SimpleNamespace(provider="openai", model="gpt"),
+        tts=SimpleNamespace(provider="elevenlabs", model="flash"),
+        stt=service,
+        is_realtime=False,
+        realtime=None,
+    )
+
+
+def _call_stt():
+    return SimpleNamespace(fallback_metrics={"switched": 0, "backup_unavailable": 1})
+
+
+@pytest.mark.asyncio
+async def test_stt_metrics_follow_the_call_stt_after_the_initial_agent_is_reset(
+    factory,
+):
+    instance, _definition = factory
+    instance._stt = _call_stt()
+    configuration = _visit_configuration()
+    engine = PipecatEngine(workflow=None, call_context_vars={})
+    engine.active_agent.is_child = True
+    engine.active_agent.workflow = SimpleNamespace(
+        uses_variable_extraction=lambda: False
+    )
+    engine.set_agent_factory(instance)
+
+    engine.build_initial_agent_services(configuration)
+    assert engine.active_agent.stt is instance._stt
+
+    await engine.discard_initial_agent(reset=True)
+    assert engine.active_agent.stt is None
+    engine.finalize_initial_agent(configuration)
+
+    assert engine.active_agent.stt is instance._stt
+    assert engine.active_agent.describe()["stt_fallback_metrics"] == {
+        "switched": 0,
+        "backup_unavailable": 1,
+    }
+
+
+@pytest.mark.asyncio
+async def test_stt_metrics_follow_the_call_stt_into_a_handed_off_visit(
+    factory, monkeypatch
+):
+    instance, _definition = factory
+    instance._stt = _call_stt()
+    monkeypatch.setattr(
+        instance,
+        "_resolve_destination_configuration",
+        AsyncMock(
+            return_value=SimpleNamespace(effective=_visit_configuration(), snapshot={})
+        ),
+    )
+
+    runtime = await instance.build(workflow_id=9)
+
+    assert runtime.stt is instance._stt
+    assert runtime.describe()["stt_fallback_metrics"] == {
+        "switched": 0,
+        "backup_unavailable": 1,
+    }

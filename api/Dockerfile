@@ -174,5 +174,8 @@ USER dograh
 # Expose the port FastAPI will run on
 EXPOSE 8000
 
+ARG ENGINE_BUILD
+ENV ENGINE_BUILD=$ENGINE_BUILD
+
 # Run the FastAPI app with uvicorn
 CMD ["./scripts/start_services_docker.sh"]

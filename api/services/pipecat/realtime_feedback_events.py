@@ -54,12 +54,21 @@ def build_bot_text_event(
     text: str,
     timestamp: str | None = None,
     end_timestamp: str | None = None,
+    outcome: str | None = None,
+    interrupted: bool | None = None,
+    played_ms: int | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {"text": text}
     if timestamp is not None:
         payload["timestamp"] = timestamp
     if end_timestamp is not None:
         payload["end_timestamp"] = end_timestamp
+    if outcome is not None:
+        payload["outcome"] = outcome
+    if interrupted is not None:
+        payload["interrupted"] = interrupted
+    if played_ms is not None:
+        payload["played_ms"] = played_ms
     return {
         "type": RealtimeFeedbackType.BOT_TEXT.value,
         "payload": payload,

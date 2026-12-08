@@ -105,6 +105,7 @@ RUN set -eu ; \
 
 # Stage 4: Runtime - Minimal image with only runtime dependencies
 FROM python:3.13-slim AS runner
+ARG ENGINE_BUILD
 
 WORKDIR /app
 
@@ -165,6 +166,7 @@ COPY --from=ts-deps --chown=dograh:dograh /ts_validator/node_modules ./api/mcp_s
 COPY --chown=dograh:dograh ./docs ./docs
 
 ENV PYTHONPATH=/app
+ENV ENGINE_BUILD=$ENGINE_BUILD
 
 # Disable file logging in Docker - logs go to stdout for docker logs
 ENV LOG_TO_FILE=false

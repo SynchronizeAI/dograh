@@ -140,19 +140,29 @@ def register_event_handlers(
         """Wait for the Start node's fetch, ringing while the caller waits."""
         if pre_call_fetch_task is None:
             return None
-        if pre_call_fetch_task.done():
-            return pre_call_fetch_task.result()
-        logger.info("Pre-call fetch still in progress, playing ringer while waiting")
-        hold = HoldAudio(
-            sample_rate=engine.hold_audio_sample_rate,
-            queue_frame=transport.output().queue_frame,
-            name=f"pre-call-ringer:{workflow_run_id}",
-        )
-        hold.start()
+        wait_started = time.monotonic()
+        hold = None
+        if not pre_call_fetch_task.done():
+            logger.info("Pre-call fetch still in progress, playing ringer while waiting")
+            hold = HoldAudio(
+                sample_rate=engine.hold_audio_sample_rate,
+                queue_frame=transport.output().queue_frame,
+                name=f"pre-call-ringer:{workflow_run_id}",
+            )
+            hold.start()
         try:
-            return await pre_call_fetch_task
+            fetched = await pre_call_fetch_task
+            waited_ms = round((time.monotonic() - wait_started) * 1000) if hold else 0
         finally:
-            await hold.stop()
+            if hold is not None:
+                await hold.stop()
+        pre_call = {
+            "outcome": fetched.outcome,
+            "elapsed_ms": fetched.elapsed_ms,
+            "waited_ms": waited_ms,
+        }
+        engine.record_context({"pre_call": pre_call})
+        return fetched
 
     async def apply_pre_call_fetch(fetched: PreCallFetchResult):
         """Fold the fetch into the call: context first, then the visit's models.

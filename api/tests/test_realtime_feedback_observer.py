@@ -433,6 +433,7 @@ async def test_speculation_lifecycle_records_commit_savings_and_wasted_calls():
         "caller_stop",
         "llm_speculation_time_saved",
         "llm_speculation_start",
+        "llm_request",
         "llm_speculation_discard",
     ], stages
     assert stages[4]["time_saved_ms"] == 250
@@ -519,7 +520,7 @@ async def test_spoken_aggregated_sentence_marks_first_sentence_and_tts_request()
 
 
 @pytest.mark.asyncio
-async def test_unattributed_cascade_response_stages_are_skipped():
+async def test_cascade_response_stages_are_logged_per_request():
     logs = InMemoryLogsBuffer(workflow_run_id=123)
     coordinator = TranscriptLogCoordinator(logs)
     turn_observer = _FakeAggregator()
@@ -548,6 +549,7 @@ async def test_unattributed_cascade_response_stages_are_skipped():
         sentence,
         TTSSpeakFrame("The previous answer.", append_to_context=False),
         TTSAudioRawFrame(b"\x00\x00", 16000, 1),
+        BotStartedSpeakingFrame(),
     ):
         await observer.on_push_frame(
             _frame_pushed(
@@ -575,6 +577,11 @@ async def test_unattributed_cascade_response_stages_are_skipped():
     ]
     assert [(event["payload"]["stage"], event["turn"]) for event in stage_events] == [
         ("llm_request", 1),
+        ("llm_request", 2),
+        ("first_sentence_complete", 2),
+        ("tts_request", 2),
+        ("tts_first_audio", 2),
+        ("llm_first_token", 2),
         ("audio_out", 1),
     ]
 
@@ -788,7 +795,14 @@ async def test_completed_user_turn_does_not_reuse_speaking_frame_timestamps():
 @pytest.mark.asyncio
 async def test_interrupted_bot_transcript_keeps_the_interrupted_turn_interval():
     logs_buffer = InMemoryLogsBuffer(workflow_run_id=2122)
-    coordinator = TranscriptLogCoordinator(logs_buffer)
+    coordinator = TranscriptLogCoordinator(
+        logs_buffer,
+        speech_for_turn=lambda: SimpleNamespace(
+            delivered_text="A minivan, too easy,",
+            outcome=SimpleNamespace(value="interrupted"),
+            played_seconds=0.425,
+        ),
+    )
 
     await coordinator.record_turn_started(2)
     await coordinator.record_bot_started_speaking(2, "2026-07-14T13:33:02.254+00:00")
@@ -812,6 +826,9 @@ async def test_interrupted_bot_transcript_keeps_the_interrupted_turn_interval():
         "text": "A minivan, too easy,",
         "timestamp": "2026-07-14T13:33:02.254+00:00",
         "end_timestamp": "2026-07-14T13:33:03.817+00:00",
+        "outcome": "interrupted",
+        "interrupted": True,
+        "played_ms": 425,
     }
 
     await coordinator.record_bot_started_speaking(3, "2026-07-14T13:33:06.654+00:00")
@@ -854,6 +871,7 @@ async def test_handoff_line_keeps_its_interval_when_the_next_agent_speaks_in_the
         "text": handoff,
         "timestamp": "2026-10-18T19:23:49.536+00:00",
         "end_timestamp": "2026-10-18T19:23:52.817+00:00",
+        "interrupted": False,
     }
 
 
@@ -884,11 +902,13 @@ async def test_a_response_after_a_pause_in_the_same_turn_is_its_own_entry():
         "text": "Let me check.",
         "timestamp": "t0",
         "end_timestamp": "t1",
+        "interrupted": False,
     }
     assert second["payload"] == {
         "text": "It is ready.",
         "timestamp": "t2",
         "end_timestamp": "t3",
+        "interrupted": False,
     }
 
 
@@ -935,19 +955,17 @@ async def test_turn_latency_records_llm_prompt_cache_usage():
         cache_creation_input_tokens=0,
     )
 
+    metrics_frame = MetricsFrame(
+        data=[
+            LLMUsageMetricsData(
+                processor="DograhAnthropicLLMService#0",
+                model="claude-haiku-5-5",
+                value=usage,
+            )
+        ]
+    )
     await observer.on_push_frame(
-        _frame_pushed(
-            MetricsFrame(
-                data=[
-                    LLMUsageMetricsData(
-                        processor="DograhAnthropicLLMService#0",
-                        model="claude-haiku-5-5",
-                        value=usage,
-                    )
-                ]
-            ),
-            FrameDirection.DOWNSTREAM,
-        )
+        _frame_pushed(metrics_frame, FrameDirection.DOWNSTREAM)
     )
 
     [event] = logs.get_events()
@@ -955,6 +973,60 @@ async def test_turn_latency_records_llm_prompt_cache_usage():
     assert event["turn"] == 1
     assert event["payload"] == {
         "stage": "llm_cache_usage",
+        "request_id": f"{metrics_frame.id}:0",
+        "processor": "DograhAnthropicLLMService#0",
+        "prompt_tokens": 100,
+        "completion_tokens": 5,
         "cache_read_input_tokens": 80,
         "cache_creation_input_tokens": 0,
     }
+
+
+@pytest.mark.asyncio
+async def test_two_llm_requests_log_two_usage_records_with_token_fields():
+    logs = InMemoryLogsBuffer(workflow_run_id=1)
+    logs.set_current_turn(3)
+    observer = RealtimeFeedbackObserver(ws_sender=None, logs_buffer=logs)
+    for prompt_tokens in (100, 45):
+        await observer.on_push_frame(
+            _frame_pushed(LLMContextFrame(LLMContext()), FrameDirection.DOWNSTREAM)
+        )
+        usage = LLMTokenUsage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=5,
+            total_tokens=prompt_tokens + 5,
+            cache_read_input_tokens=20,
+            cache_creation_input_tokens=2,
+        )
+        await observer.on_push_frame(
+            _frame_pushed(
+                MetricsFrame(
+                    data=[
+                        LLMUsageMetricsData(
+                            processor="DograhAnthropicLLMService#0",
+                            model="claude-haiku-5-5",
+                            value=usage,
+                        )
+                    ]
+                ),
+                FrameDirection.DOWNSTREAM,
+            )
+        )
+
+    events = [
+        event for event in logs.get_events() if event["type"] == "rtf-turn-latency"
+    ]
+    requests = [event for event in events if event["payload"]["stage"] == "llm_request"]
+    usages = [
+        event for event in events if event["payload"]["stage"] == "llm_cache_usage"
+    ]
+    assert len(requests) == len(usages) == 2
+    assert len({event["payload"]["request_id"] for event in requests}) == 2
+    assert [event["payload"]["prompt_tokens"] for event in usages] == [100, 45]
+    assert all(
+        event["payload"]["processor"] == "DograhAnthropicLLMService#0"
+        and event["payload"]["completion_tokens"] == 5
+        and event["payload"]["cache_read_input_tokens"] == 20
+        and event["payload"]["cache_creation_input_tokens"] == 2
+        for event in usages
+    )

@@ -9,9 +9,10 @@ several bot utterances; each is logged with its own speech interval.
 """
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from api.services.pipecat.realtime_feedback_events import (
     build_bot_text_event,
@@ -59,11 +60,16 @@ class _TurnTranscriptState:
 class TranscriptLogCoordinator:
     """Join turn, transcript, and speech facts before appending log events."""
 
-    def __init__(self, logs_buffer: "InMemoryLogsBuffer"):
+    def __init__(
+        self,
+        logs_buffer: "InMemoryLogsBuffer",
+        speech_for_turn: Callable[[], Any] | None = None,
+    ):
         self._logs_buffer = logs_buffer
         self._states: dict[int, _TurnTranscriptState] = {}
         self._active_turn_id: int | None = None
         self._latency_observer = None
+        self._speech_for_turn = speech_for_turn
         self._lock = asyncio.Lock()
 
     def attach_latency_observer(self, observer: "RealtimeFeedbackObserver") -> None:
@@ -339,10 +345,22 @@ class TranscriptLogCoordinator:
     ) -> None:
         if side.emitted or not side.text:
             return
+        speech = self._speech_for_turn() if self._speech_for_turn else None
+        if speech and (
+            not speech.delivered_text
+            or not (
+                side.text.startswith(speech.delivered_text)
+                or speech.delivered_text.startswith(side.text)
+            )
+        ):
+            speech = None
         event = build_bot_text_event(
             text=side.text,
             timestamp=side.speech_start_timestamp or side.transcript_timestamp,
             end_timestamp=side.speech_end_timestamp,
+            outcome=(speech.outcome.value if speech and speech.outcome else None),
+            interrupted=state.interrupted,
+            played_ms=(round(speech.played_seconds * 1000) if speech else None),
         )
         await self._append(state, side, event)
 

@@ -121,6 +121,21 @@ async def test_connection_error_switches_once_and_does_not_replay_audio():
 
 
 @pytest.mark.asyncio
+async def test_unavailable_backup_is_counted_when_switch_is_refused():
+    primary = FakeSTT("primary")
+    backup = FakeSTT("backup")
+    stt, pipeline = await _pipeline(primary, backup)
+    await backup.set_usable(False)
+
+    await primary.push_error("connection closed by server")
+    await asyncio.sleep(0.05)
+
+    assert stt.strategy.active_service is primary
+    assert stt.fallback_metrics == {"switched": 0, "backup_unavailable": 1}
+    await pipeline.cleanup()
+
+
+@pytest.mark.asyncio
 async def test_replaced_reconnect_does_not_replay_or_retry():
     primary = FakeSTT("primary")
     backup = FakeSTT("backup")

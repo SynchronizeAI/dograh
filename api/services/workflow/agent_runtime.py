@@ -26,6 +26,7 @@ happens to be active when it lands.
 from __future__ import annotations
 
 import asyncio
+import os
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -131,6 +132,7 @@ class AgentRuntime:
     # through `PipecatEngine.call_worker`.
     worker: PipelineWorker | None = None
     tts: Any = None
+    stt: Any = None
     recording_router: Any = None
     user_config: Any = None
     runtime_configuration: dict[str, Any] = field(default_factory=dict)
@@ -524,4 +526,9 @@ class AgentRuntime:
         tts_fallback_metrics = getattr(self.tts, "fallback_metrics", None)
         if isinstance(tts_fallback_metrics, dict):
             description["tts_fallback_metrics"] = tts_fallback_metrics
+        stt_metrics = getattr(self.stt, "fallback_metrics", None)
+        if isinstance(stt_metrics, dict):
+            description["stt_fallback_metrics"] = stt_metrics
+        if engine_build := os.getenv("ENGINE_BUILD"):
+            description["engine_build"] = engine_build
         return description

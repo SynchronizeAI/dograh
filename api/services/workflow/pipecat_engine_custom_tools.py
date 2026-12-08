@@ -302,6 +302,7 @@ class CustomToolManager:
                     ToolCategory.TRANSFER_CALL.value,
                     ToolCategory.TRANSFER_AGENT.value,
                 }
+                config = (tool.definition or {}).get("config", {}) or {}
                 self._agent.llm.register_function(
                     function_name,
                     self._agent.bind_tool(
@@ -314,6 +315,10 @@ class CustomToolManager:
                         else None,
                     ),
                     timeout_secs=timeout_secs,
+                    cancel_on_interruption=not (
+                        tool.category == ToolCategory.HTTP_API.value
+                        and config.get("run_async") is True
+                    ),
                     is_node_transition=is_node_transition,
                 )
 

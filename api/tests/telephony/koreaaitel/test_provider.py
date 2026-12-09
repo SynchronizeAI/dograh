@@ -1,7 +1,7 @@
 """한국AI통신 inbound provider: detection, parsing, signature, VoiceML, stream start."""
 
 import json
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -26,11 +26,30 @@ WEBHOOK = {
 # printf '%s' "$URL" + sorted key/value pairs | openssl dgst -sha256 -hmac "$SECRET" -binary | base64
 SIGNATURE = "9iw6q8d6Bq+jdRnF8Dfmy25LDjR0NubO8eYGx8dlROA="
 RELAY_SECRET = "relay_test"
+KAT_CALL = {
+    "callId": "CA9f8e",
+    "accountId": "AC1a2b",
+    "direction": "inbound",
+    "status": "ringing",
+    "to": "+827012340001",
+    "dateUpdated": "2026-12-09T00:00:01Z",
+}
 
 
 def _provider(**overrides) -> KoreaAITelProvider:
     config = {"account_id": "AC1a2b", "signing_secret": SECRET, **overrides}
     return KoreaAITelProvider(config)
+
+
+def _call_api(status=200, body=KAT_CALL):
+    response = MagicMock(status=status, json=AsyncMock(return_value=body))
+    response.__aenter__ = AsyncMock(return_value=response)
+    session = MagicMock(get=MagicMock(return_value=response))
+    session.__aenter__ = AsyncMock(return_value=session)
+    return session, patch(
+        "api.services.telephony.providers.koreaaitel.provider.aiohttp.ClientSession",
+        return_value=session,
+    )
 
 
 def test_claims_vendor_webhook_and_twilio_does_not():
@@ -108,12 +127,25 @@ async def test_signature_invalid_or_missing():
 @pytest.mark.asyncio
 async def test_inbound_run_accepts_the_seoul_relay_key_only_when_configured():
     relayed = {"X-Signature": compute_signature(RELAY_SECRET, URL, WEBHOOK)}
-    configured = _provider(relay_signing_secret=RELAY_SECRET)
-    assert await configured.verify_inbound_signature(URL, WEBHOOK, relayed)
-    # The vendor's own signature still passes beside it.
-    assert await configured.verify_inbound_signature(
-        URL, WEBHOOK, {"X-Signature": SIGNATURE}
+    configured = _provider(api_key="sk_test", relay_signing_secret=RELAY_SECRET)
+    session, api = _call_api()
+    with api:
+        assert await configured.verify_inbound_signature(URL, WEBHOOK, relayed)
+    assert session.get.call_args.args == (
+        "https://api.koreaaitel.com/v1/accounts/AC1a2b/calls/CA9f8e",
     )
+    assert session.get.call_args.kwargs == {
+        "headers": {"Authorization": "Bearer sk_test"}
+    }
+    # The vendor's own signature still passes beside it.
+    session.get.reset_mock()
+    with patch(
+        "api.services.telephony.providers.koreaaitel.provider.aiohttp.ClientSession"
+    ) as client_session:
+        assert await configured.verify_inbound_signature(
+            URL, WEBHOOK, {"X-Signature": SIGNATURE}
+        )
+        client_session.assert_not_called()
     assert not await configured.verify_inbound_signature(
         URL, {**WEBHOOK, "From": "01099999999"}, relayed
     )
@@ -125,6 +157,45 @@ async def test_inbound_run_accepts_the_seoul_relay_key_only_when_configured():
     # A third key is refused.
     other = {"X-Signature": compute_signature("other", URL, WEBHOOK)}
     assert not await configured.verify_inbound_signature(URL, WEBHOOK, other)
+
+
+@pytest.mark.parametrize(
+    "status, call, expected",
+    [
+        (404, KAT_CALL, False),  # call not found
+        (200, {**KAT_CALL, "accountId": "AC-other"}, False),
+        (200, {**KAT_CALL, "to": "01099999999"}, False),
+        (200, {**KAT_CALL, "direction": "outbound"}, False),
+        (
+            200,
+            {**KAT_CALL, "status": "completed", "dateUpdated": "2026-12-09T00:00:00Z"},
+            False,
+        ),
+        (500, KAT_CALL, False),  # API error
+        (200, KAT_CALL, True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_relay_signature_requires_a_live_inbound_call(status, call, expected):
+    provider = _provider(api_key="sk_test", relay_signing_secret=RELAY_SECRET)
+    signed = {"X-Signature": compute_signature(RELAY_SECRET, URL, WEBHOOK)}
+    session, api = _call_api(status, call)
+    with api:
+        assert (
+            await provider.verify_inbound_signature(URL, WEBHOOK, signed)
+        ) is expected
+    session.get.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_relay_signature_fails_closed_without_api_key():
+    provider = _provider(relay_signing_secret=RELAY_SECRET)
+    signed = {"X-Signature": compute_signature(RELAY_SECRET, URL, WEBHOOK)}
+    with patch(
+        "api.services.telephony.providers.koreaaitel.provider.aiohttp.ClientSession"
+    ) as client_session:
+        assert not await provider.verify_inbound_signature(URL, WEBHOOK, signed)
+        client_session.assert_not_called()
 
 
 @pytest.mark.asyncio

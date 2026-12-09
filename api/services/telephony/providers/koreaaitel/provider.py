@@ -222,6 +222,36 @@ class KoreaAITelProvider(TelephonyProvider):
             return False
         return await self.verify_webhook_signature(url, webhook_data, signature)
 
+    async def _verify_relay_call(self, webhook_data: Dict[str, Any]) -> bool:
+        call_id, called_number = webhook_data.get("CallId"), webhook_data.get("To")
+        if not (self.api_key and self.account_id and call_id and called_number):
+            return False
+        url = (
+            f"https://api.koreaaitel.com/v1/accounts/{self.account_id}/calls/{call_id}"
+        )
+        try:
+            async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=5)
+            ) as session:
+                async with session.get(
+                    url, headers={"Authorization": f"Bearer {self.api_key}"}
+                ) as response:
+                    if response.status != 200:
+                        return False
+                    call = await response.json()
+            return (
+                call.get("callId") == call_id
+                and call.get("accountId") == self.account_id
+                and call.get("direction") == "inbound"
+                and call.get("status") in ("queued", "ringing", "in-progress")
+                and _national(call.get("to", "")) == _national(called_number)
+            )
+        except Exception:
+            logger.warning(
+                "한국AI통신 call lookup failed for relay-signed inbound request"
+            )
+            return False
+
     async def verify_inbound_signature(
         self,
         url: str,
@@ -244,7 +274,9 @@ class KoreaAITelProvider(TelephonyProvider):
         ):
             return False
         expected = compute_signature(self.relay_signing_secret, url, webhook_data)
-        return hmac.compare_digest(signature, expected)
+        return hmac.compare_digest(
+            signature, expected
+        ) and await self._verify_relay_call(webhook_data)
 
     async def start_inbound_stream(
         self,

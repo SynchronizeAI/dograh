@@ -13,6 +13,7 @@ import hashlib
 import hmac
 import json
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 import aiohttp
 from fastapi import HTTPException, Response
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
     from fastapi import WebSocket
 
 _COUNTRY = "KR"
+_INBOUND_RUN_PATH = "/inbound/run"
 # <Reject> as the first verb refuses the call before it is answered.
 _REJECT = '<?xml version="1.0" encoding="UTF-8"?>\n<Response><Reject reason="rejected"/></Response>'
 
@@ -50,6 +52,10 @@ def _national(raw: str) -> str:
     return rest if rest[:1] == "1" and len(rest) == 8 else "0" + rest
 
 
+def _x_signature(headers: Dict[str, str]) -> str:
+    return next((v for k, v in headers.items() if k.lower() == "x-signature"), "")
+
+
 def compute_signature(signing_secret: str, url: str, params: Dict[str, Any]) -> str:
     """The vendor's ``X-Signature``: Base64(HMAC-SHA256(secret, url + k1v1k2v2...))."""
     data = url + "".join(f"{k}{v}" for k, v in sorted(params.items()))
@@ -65,6 +71,7 @@ class KoreaAITelProvider(TelephonyProvider):
         self.account_id = config.get("account_id")
         self.signing_secret = config.get("signing_secret")
         self.api_key = config.get("api_key")
+        self.relay_signing_secret = config.get("relay_signing_secret")
         self.from_numbers = config.get("from_numbers", [])
         self.default_from_number = config.get("default_from_number")
 
@@ -205,6 +212,16 @@ class KoreaAITelProvider(TelephonyProvider):
         expected = compute_signature(self.signing_secret, url, params)
         return hmac.compare_digest(signature, expected)
 
+    async def verify_vendor_signature(
+        self, url: str, webhook_data: Dict[str, Any], headers: Dict[str, str]
+    ) -> bool:
+        """Only the vendor's ``signing_secret``: for its status and stream-end callbacks."""
+        signature = _x_signature(headers)
+        if not signature:
+            logger.warning("한국AI통신 webhook missing X-Signature")
+            return False
+        return await self.verify_webhook_signature(url, webhook_data, signature)
+
     async def verify_inbound_signature(
         self,
         url: str,
@@ -212,13 +229,22 @@ class KoreaAITelProvider(TelephonyProvider):
         headers: Dict[str, str],
         body: str = "",
     ) -> bool:
-        signature = next(
-            (v for k, v in headers.items() if k.lower() == "x-signature"), ""
-        )
-        if not signature:
-            logger.warning("Inbound 한국AI통신 webhook missing X-Signature")
+        """The vendor's signature, or the Seoul relay's on the inbound run only.
+
+        The relay key is refused on every other URL, so it cannot fetch an outbound
+        run's ``/twiml`` or post a callback.
+        """
+        if await self.verify_vendor_signature(url, webhook_data, headers):
+            return True
+        signature = _x_signature(headers)
+        if not (
+            self.relay_signing_secret
+            and signature
+            and urlsplit(url).path.endswith(_INBOUND_RUN_PATH)
+        ):
             return False
-        return await self.verify_webhook_signature(url, webhook_data, signature)
+        expected = compute_signature(self.relay_signing_secret, url, webhook_data)
+        return hmac.compare_digest(signature, expected)
 
     async def start_inbound_stream(
         self,

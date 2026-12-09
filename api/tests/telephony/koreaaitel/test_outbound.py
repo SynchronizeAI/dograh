@@ -215,6 +215,52 @@ async def test_status_callback_is_signature_verified_then_processed(monkeypatch)
     process.assert_not_awaited()
 
 
+async def test_a_relay_signed_callback_is_refused_where_a_vendor_signed_one_passes(
+    monkeypatch,
+):
+    relay = "relay_test"
+    provider = _provider(relay_signing_secret=relay)
+    process, update = AsyncMock(), AsyncMock()
+    _routes(status_routes, monkeypatch, provider, process=process)
+    monkeypatch.setattr(status_routes.db_client, "update_workflow_run", update)
+
+    # Status callback.
+    params = {"CallId": "CA9f8e", "CallStatus": "completed", "Duration": "12"}
+    handle = status_routes.handle_koreaaitel_status_callback
+    with pytest.raises(HTTPException) as excinfo:
+        await handle(
+            42,
+            _request(STATUS_URL, params, compute_signature(relay, STATUS_URL, params)),
+        )
+    assert excinfo.value.status_code == 401
+    process.assert_not_awaited()
+    vendor = compute_signature(SECRET, STATUS_URL, params)
+    assert await handle(42, _request(STATUS_URL, params, vendor)) == {
+        "status": "success"
+    }
+
+    # Stream-ended callback: only the vendor-signed reason is kept.
+    url = f"{BASE}/koreaaitel/stream-ended/42"
+    ended = {"CallId": "CA9f8e", "StreamEvent": "stopped", "StreamCloseCode": "1000"}
+    for key, kept in ((relay, False), (SECRET, True)):
+        update.reset_mock()
+        background = BackgroundTasks()
+        await status_routes.handle_koreaaitel_stream_ended(
+            42, _request(url, ended, compute_signature(key, url, ended)), background
+        )
+        await background()
+        assert update.await_count == int(kept)
+
+    # The outbound VoiceML fetch (the shared /twiml route) refuses the relay key too.
+    _routes(twiml_routes, monkeypatch, provider)
+    sent = {"CallId": "CA9f8e", "AccountId": "AC1a2b", "Direction": "outbound"}
+    with _endpoints(), pytest.raises(HTTPException) as excinfo:
+        await twiml_routes.handle_twiml_webhook(
+            7, 42, 11, _request(URL, sent, compute_signature(relay, URL, sent))
+        )
+    assert excinfo.value.status_code == 401
+
+
 async def test_status_callback_ignores_another_providers_run(monkeypatch):
     process = AsyncMock()
     ari_like = SimpleNamespace(verify_inbound_signature=AsyncMock(return_value=True))
@@ -289,6 +335,16 @@ async def test_a_broken_stream_sends_the_vendor_to_the_lines_fallback(
         42, _request(url, sent, None), BackgroundTasks()
     )
     assert response.status_code == status
+
+
+def test_relay_signing_secret_is_optional_and_reaches_the_provider():
+    field = next(f for f in SPEC.ui_metadata.fields if f.name == "relay_signing_secret")
+    assert (field.type, field.sensitive, field.required) == ("password", True, False)
+    assert field.label == "Seoul relay signing secret"
+    saved = SPEC.config_request_cls(account_id="AC1", signing_secret="s")
+    assert saved.relay_signing_secret is None
+    loaded = _config_loader({"relay_signing_secret": "k"})
+    assert SPEC.provider_cls(loaded).relay_signing_secret == "k"
 
 
 def test_api_key_is_optional_to_save_but_needed_to_dial():

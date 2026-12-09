@@ -3,7 +3,8 @@
 Missing OSS capability: Dograh has no provider for 한국AI통신's VoiceML webhook
 and Stream, which is Twilio-shaped but with other field names, an HMAC-SHA256
 signature and a Bearer-key calls API. Inbound: the number's VoiceML webhook
-points at ``/inbound/run``. Outbound: ``POST /calls``, ``/twiml`` and ``routes.py``.
+points at ``/inbound/run``, which also accepts our Seoul relay's own signing key.
+Outbound: ``POST /calls``, ``/twiml`` and ``routes.py``.
 """
 
 from typing import Any, Dict
@@ -29,6 +30,7 @@ def _config_loader(value: Dict[str, Any]) -> Dict[str, Any]:
         "account_id": value.get("account_id"),
         "signing_secret": value.get("signing_secret"),
         "api_key": value.get("api_key"),
+        "relay_signing_secret": value.get("relay_signing_secret"),
     }
 
 
@@ -56,6 +58,15 @@ _UI_METADATA = ProviderUIMetadata(
             type="password",
             required=False,
             sensitive=True,
+        ),
+        ProviderUIField(
+            name="relay_signing_secret",
+            label="Seoul relay signing secret",
+            type="password",
+            required=False,
+            sensitive=True,
+            description="Signs inbound calls our Seoul LiveKit server relays; "
+            "accepted only on the inbound run.",
         ),
     ],
 )

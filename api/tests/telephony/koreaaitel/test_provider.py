@@ -5,7 +5,10 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from api.services.telephony.providers.koreaaitel.provider import KoreaAITelProvider
+from api.services.telephony.providers.koreaaitel.provider import (
+    KoreaAITelProvider,
+    compute_signature,
+)
 from api.services.telephony.providers.twilio.provider import TwilioProvider
 
 URL = "https://dograh.example/api/v1/telephony/inbound/run"
@@ -22,10 +25,12 @@ WEBHOOK = {
 # Computed independently, following the vendor's documented algorithm:
 # printf '%s' "$URL" + sorted key/value pairs | openssl dgst -sha256 -hmac "$SECRET" -binary | base64
 SIGNATURE = "9iw6q8d6Bq+jdRnF8Dfmy25LDjR0NubO8eYGx8dlROA="
+RELAY_SECRET = "relay_test"
 
 
-def _provider() -> KoreaAITelProvider:
-    return KoreaAITelProvider({"account_id": "AC1a2b", "signing_secret": SECRET})
+def _provider(**overrides) -> KoreaAITelProvider:
+    config = {"account_id": "AC1a2b", "signing_secret": SECRET, **overrides}
+    return KoreaAITelProvider(config)
 
 
 def test_claims_vendor_webhook_and_twilio_does_not():
@@ -98,6 +103,48 @@ async def test_signature_invalid_or_missing():
         URL + "?x=1", WEBHOOK, {"x-signature": SIGNATURE}
     )
     assert not await provider.verify_inbound_signature(URL, WEBHOOK, {})
+
+
+@pytest.mark.asyncio
+async def test_inbound_run_accepts_the_seoul_relay_key_only_when_configured():
+    relayed = {"X-Signature": compute_signature(RELAY_SECRET, URL, WEBHOOK)}
+    configured = _provider(relay_signing_secret=RELAY_SECRET)
+    assert await configured.verify_inbound_signature(URL, WEBHOOK, relayed)
+    # The vendor's own signature still passes beside it.
+    assert await configured.verify_inbound_signature(
+        URL, WEBHOOK, {"X-Signature": SIGNATURE}
+    )
+    assert not await configured.verify_inbound_signature(
+        URL, {**WEBHOOK, "From": "01099999999"}, relayed
+    )
+    assert not await configured.verify_inbound_signature(URL, WEBHOOK, {})
+
+    # No relay key configured, or a blank one: the same signed run is refused.
+    for provider in (_provider(), _provider(relay_signing_secret="")):
+        assert not await provider.verify_inbound_signature(URL, WEBHOOK, relayed)
+    # A third key is refused.
+    other = {"X-Signature": compute_signature("other", URL, WEBHOOK)}
+    assert not await configured.verify_inbound_signature(URL, WEBHOOK, other)
+
+
+@pytest.mark.asyncio
+async def test_relay_key_is_refused_off_the_inbound_run():
+    provider = _provider(relay_signing_secret=RELAY_SECRET)
+    for path in ("/twiml", "/koreaaitel/status-callback/42", "/inbound/run/x"):
+        url = f"https://dograh.example/api/v1/telephony{path}"
+        relayed = {"X-Signature": compute_signature(RELAY_SECRET, url, WEBHOOK)}
+        assert not await provider.verify_inbound_signature(url, WEBHOOK, relayed)
+        assert not await provider.verify_vendor_signature(url, WEBHOOK, relayed)
+
+
+@pytest.mark.asyncio
+async def test_vendor_signature_check_never_takes_the_relay_key():
+    provider = _provider(relay_signing_secret=RELAY_SECRET)
+    relayed = {"X-Signature": compute_signature(RELAY_SECRET, URL, WEBHOOK)}
+    assert not await provider.verify_vendor_signature(URL, WEBHOOK, relayed)
+    assert await provider.verify_vendor_signature(
+        URL, WEBHOOK, {"x-signature": SIGNATURE}
+    )
 
 
 @pytest.mark.asyncio

@@ -26,7 +26,7 @@ async def handle_koreaaitel_status_callback(workflow_run_id: int, request: Reque
         return {"status": "ignored", "reason": "not_a_koreaaitel_run"}
     provider = await get_telephony_provider_for_run(run, run.workflow.organization_id)
     data = dict(await request.form())
-    if not await provider.verify_inbound_signature(
+    if not await provider.verify_vendor_signature(
         str(request.url), data, dict(request.headers)
     ):
         raise HTTPException(status_code=401, detail="Invalid webhook signature")
@@ -76,7 +76,7 @@ async def _keep_stream_end(workflow_run_id: int, url: str, data: dict, headers: 
             provider = await get_telephony_provider_for_run(
                 run, run.workflow.organization_id
             )
-            signed = await provider.verify_inbound_signature(url, data, headers)
+            signed = await provider.verify_vendor_signature(url, data, headers)
         if not signed:
             logger.warning(
                 f"[run {workflow_run_id}] unverified stream-ended callback: {ended}"

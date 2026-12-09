@@ -2538,6 +2538,10 @@ export type KoreaAiTelConfigurationRequest = {
      * Webhook Signing Secret
      */
     signing_secret: string;
+    /**
+     * Relay Signing Secret
+     */
+    relay_signing_secret?: string | null;
 };
 
 /**

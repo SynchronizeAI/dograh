@@ -39,16 +39,31 @@ async def handle_koreaaitel_status_callback(workflow_run_id: int, request: Reque
 async def handle_koreaaitel_stream_ended(
     workflow_run_id: int, request: Request, background: BackgroundTasks
 ):
-    """``<Connect action>``: hang up at once, as before, and keep why the stream closed.
+    """``<Connect action>``: hang up when we closed the stream, and keep why it closed.
+
+    A stream that broke under a live call (``failed``, or a close code other than our
+    1000, such as 1006) answers 503, so the vendor requests the number's
+    ``voiceFallbackUrl`` (the line's voicemail) instead of dropping the caller
+    (/docs/build/voiceml, 대체 URL: it covers action requests too). A call without a
+    fallback, as every outbound one, still ends.
 
     The reason is kept after the reply, so a slow or failing lookup never holds the
-    call open or sends the vendor to the line's fallback URL.
+    call open.
     """
     data = dict(await request.form())
     background.add_task(
         _keep_stream_end, workflow_run_id, str(request.url), data, dict(request.headers)
     )
-    return Response(content=_HANGUP, media_type="application/xml")
+    broke = data.get("StreamEvent") == "failed" or data.get("StreamCloseCode") not in (
+        None,
+        "",
+        "1000",
+    )
+    return Response(
+        content=_HANGUP,
+        media_type="application/xml",
+        status_code=503 if broke else 200,
+    )
 
 
 async def _keep_stream_end(workflow_run_id: int, url: str, data: dict, headers: dict):

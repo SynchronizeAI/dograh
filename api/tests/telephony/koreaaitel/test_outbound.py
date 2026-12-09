@@ -270,6 +270,27 @@ async def test_stream_end_hangs_up_and_keeps_only_a_signed_reason(monkeypatch):
     update.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("event", "code", "status"),
+    [
+        ("stopped", "1000", 200),
+        ("stopped", "", 200),
+        ("stopped", "1006", 503),
+        ("stopped", "1012", 503),
+        ("failed", "", 503),
+    ],
+)
+async def test_a_broken_stream_sends_the_vendor_to_the_lines_fallback(
+    event, code, status
+):
+    url = f"{BASE}/koreaaitel/stream-ended/42"
+    sent = {"CallId": "CA9f8e", "StreamEvent": event, "StreamCloseCode": code}
+    response = await status_routes.handle_koreaaitel_stream_ended(
+        42, _request(url, sent, None), BackgroundTasks()
+    )
+    assert response.status_code == status
+
+
 def test_api_key_is_optional_to_save_but_needed_to_dial():
     field = next(f for f in SPEC.ui_metadata.fields if f.name == "api_key")
     assert field.sensitive and not field.required

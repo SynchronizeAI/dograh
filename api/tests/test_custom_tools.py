@@ -1919,6 +1919,12 @@ class TestCustomToolManagerUnit:
             assert registered_kwargs["api_call"]["cancel_on_interruption"] is (
                 not async_tool
             )
+            assert (
+                mock_engine.active_agent._tool_handlers[
+                    registered_handlers["api_call"]
+                ][-1]
+                is async_tool
+            )
 
         # Now test that the handler works
         handler = registered_handlers["api_call"]

@@ -313,6 +313,8 @@ class CustomToolManager:
                         messages=tool_messages(tool.definition)
                         if not is_node_transition
                         else None,
+                        cancel_on_finish=tool.category == ToolCategory.HTTP_API.value
+                        and config.get("run_async") is True,
                     ),
                     timeout_secs=timeout_secs,
                     cancel_on_interruption=not (

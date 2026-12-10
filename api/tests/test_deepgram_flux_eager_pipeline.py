@@ -5,12 +5,17 @@ turn aggregation, the worker bus, speculation gates and tool runners are real.
 """
 
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
-from pipecat.frames.frames import FunctionCallResultFrame, LLMContextFrame
+from pipecat.frames.frames import (
+    FunctionCallInProgressFrame,
+    FunctionCallResultFrame,
+    LLMContextFrame,
+)
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
@@ -50,8 +55,8 @@ class Probe(FrameProcessor):
         await self.push_frame(frame, direction)
 
 
-async def wait_until(predicate):
-    async with asyncio.timeout(3):
+async def wait_until(predicate, timeout=10):
+    async with asyncio.timeout(timeout):
         while not predicate():
             await asyncio.sleep(0.01)
 
@@ -160,6 +165,7 @@ async def eager_pipeline(request, monkeypatch):
         yield SimpleNamespace(
             primary=primary,
             llm=llm,
+            user_aggregator=user,
             spoken=spoken,
             event=event,
             requests=lambda: [
@@ -284,15 +290,61 @@ async def test_async_tool_result_after_eager_end_reaches_the_caller_turn(
     eager_pipeline, run_async, release_at, ending
 ):
     h = eager_pipeline
+    initial_transcript = "Look up the status."
+    eager_transcript = "What else should I know?"
     call_chunks = MockLLMService.create_function_call_chunks(
         "lookup", {}, tool_call_id="lookup-first"
     )
     tool_chunks = MockLLMService.create_text_chunks("I am checking.")[:-1] + call_chunks
+    if not run_async:
+        follow_up_responses = ["Correct answer."]
+        expected_spoken = ["I am checking.", "Correct answer."]
+    elif release_at == "before_eager":
+        follow_up_responses = ["The status is yes, and I heard your question."]
+        expected_spoken = ["I am checking.", follow_up_responses[0]]
+    elif ending == "TurnResumed":
+        follow_up_responses = [
+            "Obsolete speculative answer.",
+            "The status is yes, and I heard your question.",
+        ]
+        expected_spoken = ["I am checking.", follow_up_responses[1]]
+    elif ending == "different transcript":
+        follow_up_responses = [
+            "Obsolete speculative answer.",
+            "I heard your question about price.",
+            "The lookup returned yes.",
+        ]
+        expected_spoken = [
+            "I am checking.",
+            follow_up_responses[1],
+            follow_up_responses[2],
+        ]
+    else:
+        follow_up_responses = [
+            "I heard your question.",
+            "The lookup returned yes.",
+        ]
+        expected_spoken = ["I am checking.", *follow_up_responses]
     h.primary.set_mock_steps(
-        [tool_chunks, MockLLMService.create_text_chunks("Correct answer.")]
+        [tool_chunks]
+        + [MockLLMService.create_text_chunks(text) for text in follow_up_responses]
     )
     entered, release = asyncio.Event(), asyncio.Event()
+    function_in_progress = asyncio.Event()
     calls, results, provider_requests, request_frames = [], [], [], []
+
+    process_user_frame = h.user_aggregator.process_frame
+
+    async def observe_user_frame(frame, direction):
+        result = await process_user_frame(frame, direction)
+        if (
+            isinstance(frame, FunctionCallInProgressFrame)
+            and frame.tool_call_id == "lookup-first"
+        ):
+            function_in_progress.set()
+        return result
+
+    h.user_aggregator.process_frame = observe_user_frame
 
     async def lookup(params):
         calls.append(params.tool_call_id)
@@ -300,7 +352,8 @@ async def test_async_tool_result_after_eager_end_reaches_the_caller_turn(
         await release.wait()
         await params.result_callback({"found": "yes"})
 
-    h.llm.register_function("lookup", lookup, cancel_on_interruption=run_async)
+    # Pipecat uses cancel_on_interruption=False for async tools.
+    h.llm.register_function("lookup", lookup, cancel_on_interruption=not run_async)
     for service in getattr(h.llm, "_services", [h.primary]):
         original = service.get_chat_completions
         process_frame = service.process_frame
@@ -334,14 +387,32 @@ async def test_async_tool_result_after_eager_end_reaches_the_caller_turn(
         await wait_until(lambda: len(results) == 1)
 
     h.primary.broadcast_frame = observe_result
-    await h.event("StartOfTurn", "Look up the status.")
-    await h.event("EndOfTurn", "Look up the status.")
+    await h.event("StartOfTurn", initial_transcript)
+    await h.event("EndOfTurn", initial_transcript)
     await wait_until(entered.is_set)
+    # The function handler can start before its in-progress frame reaches the
+    # user aggregator. Wait for that frame before starting the next user turn,
+    # so the aggregator has classified the call using its cancellation policy.
+    await wait_until(function_in_progress.is_set)
     await h.event("StartOfTurn", "What else should I know?")
     if release_at == "before_eager":
         await finish_tool()
     await h.event("EagerEndOfTurn", "What else should I know?")
     if release_at == "between":
+        # Ensure the eager request has captured the running-tool placeholder
+        # before the result is released. The STT helper's short drain delay
+        # alone does not guarantee that the worker processed the eager frame.
+        if run_async:
+            await wait_until(
+                lambda: any(
+                    request[-1] == {"role": "user", "content": eager_transcript}
+                    and len(request) > 3
+                    and request[3].get("role") == "tool"
+                    and request[3].get("tool_call_id") == "lookup-first"
+                    and json.loads(request[3]["content"]).get("status") == "running"
+                    for request in provider_requests[1:]
+                )
+            )
         await finish_tool()
     if ending == "TurnResumed":
         await h.event("TurnResumed")
@@ -353,12 +424,146 @@ async def test_async_tool_result_after_eager_end_reaches_the_caller_turn(
     await h.event("EndOfTurn", transcript)
     if release_at == "after_end":
         await finish_tool()
-    await wait_until(lambda: len(h.spoken) == 2)
+    await wait_until(lambda: h.spoken == expected_spoken)
+    # Let any duplicate result-triggered response become visible before checking
+    # the exact speech sequence.
+    await asyncio.sleep(0.1)
     assert calls == ["lookup-first"] and results == [{"found": "yes"}]
-    assert len(provider_requests) == 2 and [f.speculation for f in h.requests()] == [
-        False,
-        release_at == "before_eager",
+    assert h.spoken == expected_spoken
+
+    first_context = [
+        {"role": "user", "content": initial_transcript},
+        {"role": "assistant", "content": "I am checking."},
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "lookup-first",
+                    "function": {"name": "lookup", "arguments": "{}"},
+                    "type": "function",
+                }
+            ],
+        },
     ]
-    messages = {m.get("role"): m.get("content", "") for m in provider_requests[-1]}
-    assert transcript in messages["user"] and "found" in messages["tool"]
-    assert h.spoken == ["I am checking.", "Correct answer."]
+    assert provider_requests[0] == [{"role": "user", "content": initial_transcript}]
+    for request in provider_requests[1:]:
+        assert request[:3] == first_context
+
+    if not run_async:
+        assert len(provider_requests) == 2
+        final_context = provider_requests[1]
+        assert [m["role"] for m in final_context] == [
+            "user", "assistant", "assistant", "tool", "user"
+        ]
+        assert final_context[3] == {
+            "role": "tool",
+            "content": '{"found": "yes"}',
+            "tool_call_id": "lookup-first",
+        }
+        assert [m["content"] for m in final_context if m["role"] == "user"] == [
+            initial_transcript,
+            transcript,
+        ]
+        assert [f.speculation for f in h.requests()] == [
+            False,
+            release_at == "before_eager",
+        ]
+    else:
+        expected_request_count = {
+            ("before_eager", "commit"): 2,
+            ("between", "commit"): 3,
+            ("between", "TurnResumed"): 3,
+            ("between", "different transcript"): 4,
+            ("after_end", "commit"): 3,
+        }[(release_at, ending)]
+        assert len(provider_requests) == expected_request_count
+        assert [f.speculation for f in h.requests()] == [
+            False,
+            True,
+            *([False] * (expected_request_count - 2)),
+        ]
+
+        if release_at == "before_eager":
+            result_context = provider_requests[1]
+            assert [m["role"] for m in result_context] == [
+                "user", "assistant", "assistant", "tool", "user"
+            ]
+            assert result_context[3] == {
+                "role": "tool",
+                "content": '{"found": "yes"}',
+                "tool_call_id": "lookup-first",
+            }
+            assert [m["content"] for m in result_context if m["role"] == "user"] == [
+                initial_transcript,
+                transcript,
+            ]
+        else:
+            speculative_context = provider_requests[1]
+            assert [m["role"] for m in speculative_context] == [
+                "user", "assistant", "assistant", "tool", "user"
+            ]
+            assert speculative_context[3]["tool_call_id"] == "lookup-first"
+            assert json.loads(speculative_context[3]["content"])["status"] == "running"
+            assert speculative_context[4] == {
+                "role": "user",
+                "content": eager_transcript,
+            }
+
+            if ending == "TurnResumed":
+                committed_context = provider_requests[2]
+                assert [m["role"] for m in committed_context] == [
+                    "user", "assistant", "assistant", "tool", "user"
+                ]
+                assert committed_context[3] == {
+                    "role": "tool",
+                    "content": '{"found": "yes"}',
+                    "tool_call_id": "lookup-first",
+                }
+                assert committed_context[4] == {"role": "user", "content": transcript}
+            elif ending == "different transcript":
+                caller_context = provider_requests[2]
+                assert [m["role"] for m in caller_context] == [
+                    "user", "assistant", "assistant", "tool", "user"
+                ]
+                assert json.loads(caller_context[3]["content"])["status"] == "running"
+                assert caller_context[4] == {"role": "user", "content": transcript}
+
+                result_context = provider_requests[3]
+                assert [m["role"] for m in result_context] == [
+                    "user", "assistant", "assistant", "tool", "user", "developer", "assistant"
+                ]
+                assert result_context[3]["tool_call_id"] == "lookup-first"
+                assert json.loads(result_context[3]["content"])["status"] == "running"
+                caller_answer = follow_up_responses[1]
+                assert result_context[5]["role"] == "developer"
+                assert result_context[-1] == {
+                    "role": "assistant",
+                    "content": caller_answer,
+                }
+                deferred_result = json.loads(result_context[5]["content"])
+                assert deferred_result["status"] == "finished"
+                assert deferred_result["tool_call_id"] == "lookup-first"
+                assert json.loads(deferred_result["result"]) == {"found": "yes"}
+                assert [m["content"] for m in result_context if m["role"] == "user"] == [
+                    initial_transcript,
+                    transcript,
+                ]
+            else:
+                result_context = provider_requests[2]
+                assert [m["role"] for m in result_context] == [
+                    "user", "assistant", "assistant", "tool", "user", "assistant", "developer"
+                ]
+                assert result_context[3]["tool_call_id"] == "lookup-first"
+                assert json.loads(result_context[3]["content"])["status"] == "running"
+                assert result_context[5] == {
+                    "role": "assistant",
+                    "content": follow_up_responses[0],
+                }
+                deferred_result = json.loads(result_context[6]["content"])
+                assert deferred_result["status"] == "finished"
+                assert deferred_result["tool_call_id"] == "lookup-first"
+                assert json.loads(deferred_result["result"]) == {"found": "yes"}
+                assert [m["content"] for m in result_context if m["role"] == "user"] == [
+                    initial_transcript,
+                    transcript,
+                ]

@@ -171,6 +171,7 @@ class AgentRuntime:
             Callable[[], bool],
             ToolMessages | None,
             bool,
+            bool,
         ],
     ] = field(default_factory=dict, init=False, repr=False)
 
@@ -182,6 +183,7 @@ class AgentRuntime:
         is_node_transition: bool = False,
         timeout_secs: float | None = None,
         messages: ToolMessages | None = None,
+        cancel_on_finish: bool = False,
     ) -> FunctionCallHandler:
         """Keep accepted ordinary tools alive when this visit is cancelled."""
         if self._tool_execution_owner is None:
@@ -216,6 +218,7 @@ class AgentRuntime:
                     if (execution := self._tool_execution_owner.get(tool_call_id))
                     is not None
                     and execution.task is not None
+                    and not execution.cancel_on_finish
                 ]
                 if tasks:
                     await asyncio.shield(
@@ -223,6 +226,7 @@ class AgentRuntime:
                     )
                 failed = any(
                     (execution := self._tool_execution_owner.get(s)) is not None
+                    and not execution.cancel_on_finish
                     and execution.task is not None
                     and execution.task.done()
                     and (
@@ -250,6 +254,7 @@ class AgentRuntime:
                     execution = self._tool_execution_owner.start(
                         handler, params, timeout_secs, messages
                     )
+                    execution.cancel_on_finish = cancel_on_finish
                 if execution is not None:
                     self._tool_execution_owner.set_result_callback(
                         execution, params.result_callback
@@ -282,6 +287,7 @@ class AgentRuntime:
             can_accept,
             messages,
             is_node_transition,
+            cancel_on_finish,
         )
         return bound
 
@@ -305,10 +311,10 @@ class AgentRuntime:
             binding = self._tool_handlers.get(item.registry_item.handler)
             if binding is None:
                 continue
-            handler, timeout_secs, can_accept, messages, is_node_transition = binding
+            handler, timeout_secs, can_accept, messages, transition, cancel = binding
             if not can_accept():
                 continue
-            if is_node_transition:
+            if transition:
                 transitions.append(item.tool_call_id)
                 continue
             if round_allowed is None:
@@ -331,13 +337,14 @@ class AgentRuntime:
                           "detail": "No more tool calls this turn; tell the caller what is known and offer a next step"}
                          if not round_allowed else None)
             effective_timeout = item.registry_item.timeout_secs or timeout_secs or llm._function_call_timeout_secs
-            self._tool_execution_owner.start(
+            execution = self._tool_execution_owner.start(
                 handler,
                 params,
                 effective_timeout,
                 messages,
                 rejection=rejection,
             )
+            execution.cancel_on_finish = cancel
             accepted.add(item.tool_call_id)
 
         if accepted:

@@ -178,6 +178,97 @@ async def test_mixed_batch_waits_for_save_before_transition_and_records_it(
 
 
 @pytest.mark.asyncio
+async def test_finish_cancels_async_http_tool_but_waits_for_sync_tool(running_engine):
+    engine, llm = running_engine
+    async_started, async_cancelled, release_async = (
+        asyncio.Event(),
+        asyncio.Event(),
+        asyncio.Event(),
+    )
+    sync_started, release_sync = asyncio.Event(), asyncio.Event()
+
+    async def async_http(params):
+        async_started.set()
+        try:
+            await release_async.wait()
+        except asyncio.CancelledError:
+            async_cancelled.set()
+            raise
+
+    async def sync_tool(params):
+        sync_started.set()
+        await release_sync.wait()
+        await params.result_callback({"saved": True})
+
+    llm.register_function(
+        "async_http",
+        engine.active_agent.bind_tool(engine, async_http, cancel_on_finish=True),
+    )
+    llm.register_function("sync_tool", engine.active_agent.bind_tool(engine, sync_tool))
+    await llm.run_function_calls(
+        [call(engine, "async_http", "async-1"), call(engine, "sync_tool", "sync-1")]
+    )
+    await asyncio.wait_for(async_started.wait(), 1)
+    await asyncio.wait_for(sync_started.wait(), 1)
+
+    finishing = asyncio.create_task(engine.finish_tool_calls())
+    try:
+        await asyncio.wait_for(async_cancelled.wait(), 1)
+        assert not finishing.done()
+        release_sync.set()
+        await asyncio.wait_for(finishing, 1)
+    finally:
+        release_async.set()
+        release_sync.set()
+        await asyncio.gather(finishing, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_end_call_does_not_wait_for_async_http_sibling(running_engine):
+    engine, llm = running_engine
+    async_started, async_cancelled, ended = (
+        asyncio.Event(),
+        asyncio.Event(),
+        asyncio.Event(),
+    )
+
+    async def async_http(_params):
+        async_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            async_cancelled.set()
+            raise
+
+    async def end_call(params):
+        ended.set()
+        await params.result_callback(
+            {"ended": True},
+            properties=FunctionCallResultProperties(run_llm=False),
+        )
+
+    llm.register_function(
+        "async_http",
+        engine.active_agent.bind_tool(engine, async_http, cancel_on_finish=True),
+    )
+    llm.register_function(
+        "end_call",
+        engine.active_agent.bind_tool(engine, end_call, is_node_transition=True),
+        is_node_transition=True,
+    )
+    await llm.run_function_calls(
+        [call(engine, "async_http", "async-1"), call(engine, "end_call", "end-1")]
+    )
+    try:
+        await asyncio.wait_for(async_started.wait(), 1)
+        await asyncio.wait_for(ended.wait(), 1)
+        assert not async_cancelled.is_set()
+    finally:
+        await asyncio.wait_for(engine.finish_tool_calls(), 1)
+    assert async_cancelled.is_set()
+
+
+@pytest.mark.asyncio
 async def test_failed_sibling_prevents_transition_and_returns_typed_not_run(running_engine):
     engine, llm = running_engine
     ended = AsyncMock()

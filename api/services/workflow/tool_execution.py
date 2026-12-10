@@ -24,6 +24,7 @@ MAX_TOOL_ROUNDS_PER_TURN = 4
 @dataclass
 class ToolExecution:
     task: asyncio.Task[None] | None = None
+    cancel_on_finish: bool = False
     result: Any = None
     properties: FunctionCallResultProperties | None = None
     received_result: bool = False
@@ -210,7 +211,10 @@ class ToolExecutionOwner:
                 execution.messages.stop()
 
     async def finish(self) -> None:
-        """Wait for accepted invocations, preserving their individual deadlines."""
+        """Cancel marked executions and wait for the rest."""
+        for e in self._executions.values():
+            if e.cancel_on_finish and e.task and not e.task.done():
+                e.task.cancel()
         while pending := [
             e.task
             for e in self._executions.values()

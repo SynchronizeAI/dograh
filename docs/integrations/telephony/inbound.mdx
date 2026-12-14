@@ -132,7 +132,9 @@ verify the VoiceML webhook. To place calls from Dograh as well, add the **API
 Key** from **Dashboard > 개발자 > API 키**; it remains required when a call
 pins a caller ID. See [outbound caller ID rules](/integrations/telephony/overview#outbound-caller-id)
 for when a default is needed. A campaign rotates over every active number of
-the configuration, so keep only numbers meant for outbound active there.
+the configuration, so keep only numbers meant for outbound active there. Calls
+placed from Dograh ask 한국AI통신 not to record them, whatever the number's own
+recording setting is.
 Dograh omits `From`, `ForwardedFrom`, and `To` from the persisted run-log
 payload. When `CallerIdRestricted` is `true`, it also blanks `From` and
 `ForwardedFrom` during webhook normalization.

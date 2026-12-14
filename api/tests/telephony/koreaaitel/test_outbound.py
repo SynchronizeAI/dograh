@@ -1,6 +1,7 @@
 """한국AI통신 outbound: the calls API request, VoiceML, status mapping, signed webhooks."""
 
 import hashlib
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -16,6 +17,10 @@ from api.services.telephony.providers.koreaaitel.provider import (
     compute_signature,
 )
 from api.services.telephony.providers.twilio import routes as twiml_routes
+from api.services.telephony.status_processor import (
+    IN_FLIGHT_STATUSES,
+    TERMINAL_NOT_CONNECTED_STATUSES,
+)
 
 PKG = "api.services.telephony.providers.koreaaitel.provider"
 SECRET = "whsec_test"
@@ -73,7 +78,10 @@ async def test_initiate_call_posts_the_documented_request():
             "To": "01012345678",
             "From": "07012340002",
             "Url": URL,
+            "Method": "POST",
             "StatusCallback": STATUS_URL,
+            "StatusCallbackEvent": "initiated ringing answered completed",
+            "Record": False,
         },
     }
     assert (result.call_id, result.status) == ("CA9f8e", "queued")
@@ -108,11 +116,46 @@ async def test_refused_before_any_request(overrides, call_kwargs, message):
     session.post.assert_not_called()
 
 
+async def test_no_extra_argument_reaches_the_request_body():
+    session, api = _api(201, {"callId": "CA9f8e"})
+    with api:
+        await _call(_provider(), workflow_id=7, organization_id=11, campaign_id=3)
+    body = session.post.call_args.kwargs["json"]
+    assert set(body) == {
+        "To",
+        "From",
+        "Url",
+        "Method",
+        "StatusCallback",
+        "StatusCallbackEvent",
+        "Record",
+    }
+
+
 async def test_vendor_refusal_keeps_its_status_and_code():
     _, api = _api(403, {"error": "From not registered", "code": "from_not_owned"})
     with api, pytest.raises(HTTPException) as excinfo:
         await _call(_provider())
     assert excinfo.value.status_code == 403 and "from_not_owned" in excinfo.value.detail
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "plan_no_outbound",
+        "safety_number_outbound_unsupported",
+        "toll_free_outbound_unsupported",
+        "recipient_blocked",
+        "quota_exceeded",
+    ],
+)
+async def test_vendor_422_refusals_raise_with_their_code(code):
+    session, api = _api(422, {"error": "refused", "code": code})
+    with api, pytest.raises(HTTPException) as excinfo:
+        await _call(_provider())
+    assert excinfo.value.status_code == 422
+    assert json.loads(excinfo.value.detail)["code"] == code
+    session.post.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -128,22 +171,43 @@ def test_numbers_are_sent_as_dialled(raw, wire):
     assert _national(raw) == wire
 
 
-@pytest.mark.parametrize(
-    "raw, expected",
-    [
-        ("completed", Status.COMPLETED),
-        ("no-answer", Status.NO_ANSWER),
-        ("rejected", Status.BUSY),  # a declined call, as for Vonage
-    ],
-)
+STATUS_TABLE = [
+    ("initiated", Status.INITIATED),
+    ("queued", Status.INITIATED),
+    ("ringing", Status.RINGING),
+    ("in-progress", Status.IN_PROGRESS),
+    ("answered", Status.ANSWERED),
+    ("completed", Status.COMPLETED),
+    ("no-answer", Status.NO_ANSWER),
+    ("busy", Status.BUSY),
+    ("failed", Status.FAILED),
+    ("canceled", Status.CANCELED),
+    ("rejected", Status.BUSY),
+    ("expired", Status.FAILED),
+]
+
+
+@pytest.mark.parametrize("raw, expected", STATUS_TABLE)
 def test_status_callback_maps_to_the_normalized_statuses(raw, expected):
     data = {"CallId": "CA9f8e", "CallStatus": raw, "Duration": "12"}
     pii = {"From": "07012340001", "To": "01012345678", "SipResponseCode": "486"}
     parsed = _provider().parse_status_callback({**data, **pii})
     assert parsed["status"] == expected
     assert (parsed["call_id"], parsed["duration"]) == ("CA9f8e", "12")
-    # The callee's number stays out of the run log; the failure detail stays in.
     assert parsed["extra"] == {**data, "SipResponseCode": "486"}
+
+
+@pytest.mark.parametrize("raw, expected", STATUS_TABLE)
+def test_every_mapped_status_is_one_the_run_processor_handles(raw, expected):
+    handled = TERMINAL_NOT_CONNECTED_STATUSES | IN_FLIGHT_STATUSES | {Status.COMPLETED}
+    assert expected in handled
+
+
+def test_an_unknown_status_is_passed_through_raw():
+    parsed = _provider().parse_status_callback(
+        {"CallId": "CA9f8e", "CallStatus": "awaiting_caller"}
+    )
+    assert parsed["status"] == "awaiting_caller"
 
 
 def _request(url, params, signature):

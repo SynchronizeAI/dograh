@@ -35,6 +35,8 @@ if TYPE_CHECKING:
 
 _COUNTRY = "KR"
 _INBOUND_RUN_PATH = "/inbound/run"
+_STATUS_CALLBACK_EVENTS = "initiated ringing answered completed"
+_STATUS_ALIASES = {"queued": "initiated", "rejected": "busy", "expired": "failed"}
 # <Reject> as the first verb refuses the call before it is answered.
 _REJECT = '<?xml version="1.0" encoding="UTF-8"?>\n<Response><Reject reason="rejected"/></Response>'
 
@@ -91,7 +93,10 @@ class KoreaAITelProvider(TelephonyProvider):
             "To": _national(to_number),
             "From": _national(from_number),
             "Url": webhook_url,
+            "Method": "POST",
             "StatusCallback": f"{backend_endpoint}/api/v1/telephony/koreaaitel/status-callback/{workflow_run_id}",
+            "StatusCallbackEvent": _STATUS_CALLBACK_EVENTS,
+            "Record": False,
         }
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -133,7 +138,7 @@ class KoreaAITelProvider(TelephonyProvider):
 
     def parse_status_callback(self, data: Dict[str, Any]) -> Dict[str, Any]:
         raw = data.get("CallStatus", "")
-        status = "busy" if raw == "rejected" else raw  # as for Vonage
+        status = _STATUS_ALIASES.get(raw, raw)
         return {
             "call_id": data.get("CallId", ""),
             "status": TelephonyCallStatus.from_raw(status) or status,

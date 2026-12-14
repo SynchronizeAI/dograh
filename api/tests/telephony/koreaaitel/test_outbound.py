@@ -1,6 +1,7 @@
 """한국AI통신 outbound: the calls API request, VoiceML, status mapping, signed webhooks."""
 
 import hashlib
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -8,6 +9,7 @@ import pytest
 from fastapi import BackgroundTasks, HTTPException
 
 from api.enums import TelephonyCallStatus as Status
+from api.enums import WorkflowRunState
 from api.services.telephony.providers.koreaaitel import SPEC, _config_loader
 from api.services.telephony.providers.koreaaitel import routes as status_routes
 from api.services.telephony.providers.koreaaitel.provider import (
@@ -16,8 +18,13 @@ from api.services.telephony.providers.koreaaitel.provider import (
     compute_signature,
 )
 from api.services.telephony.providers.twilio import routes as twiml_routes
+from api.services.telephony.status_processor import (
+    StatusCallbackRequest,
+    _process_status_update,
+)
 
 PKG = "api.services.telephony.providers.koreaaitel.provider"
+PROCESSOR = "api.services.telephony.status_processor"
 SECRET = "whsec_test"
 NUMBERS = ["+827012340001", "+827012340002"]
 BASE = "https://dograh.example/api/v1/telephony"
@@ -73,9 +80,13 @@ async def test_initiate_call_posts_the_documented_request():
             "To": "01012345678",
             "From": "07012340002",
             "Url": URL,
+            "Method": "POST",
             "StatusCallback": STATUS_URL,
+            "StatusCallbackEvent": "initiated ringing answered completed",
+            "Record": False,
         },
     }
+    assert session.post.call_args.kwargs["json"]["Record"] is False
     assert (result.call_id, result.status) == ("CA9f8e", "queued")
     assert result.caller_number == NUMBERS[1]  # Dograh's own E.164 form
     assert result.provider_metadata == {"call_id": "CA9f8e"}
@@ -108,11 +119,46 @@ async def test_refused_before_any_request(overrides, call_kwargs, message):
     session.post.assert_not_called()
 
 
+async def test_no_extra_argument_reaches_the_request_body():
+    session, api = _api(201, {"callId": "CA9f8e"})
+    with api:
+        await _call(_provider(), workflow_id=7, organization_id=11, campaign_id=3)
+    body = session.post.call_args.kwargs["json"]
+    assert set(body) == {
+        "To",
+        "From",
+        "Url",
+        "Method",
+        "StatusCallback",
+        "StatusCallbackEvent",
+        "Record",
+    }
+
+
 async def test_vendor_refusal_keeps_its_status_and_code():
     _, api = _api(403, {"error": "From not registered", "code": "from_not_owned"})
     with api, pytest.raises(HTTPException) as excinfo:
         await _call(_provider())
     assert excinfo.value.status_code == 403 and "from_not_owned" in excinfo.value.detail
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "plan_no_outbound",
+        "safety_number_outbound_unsupported",
+        "toll_free_outbound_unsupported",
+        "recipient_blocked",
+        "quota_exceeded",
+    ],
+)
+async def test_vendor_422_refusals_raise_with_their_code(code):
+    session, api = _api(422, {"error": "refused", "code": code})
+    with api, pytest.raises(HTTPException) as excinfo:
+        await _call(_provider())
+    assert excinfo.value.status_code == 422
+    assert json.loads(excinfo.value.detail)["code"] == code
+    session.post.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -128,22 +174,90 @@ def test_numbers_are_sent_as_dialled(raw, wire):
     assert _national(raw) == wire
 
 
-@pytest.mark.parametrize(
-    "raw, expected",
-    [
-        ("completed", Status.COMPLETED),
-        ("no-answer", Status.NO_ANSWER),
-        ("rejected", Status.BUSY),  # a declined call, as for Vonage
-    ],
-)
+STATUS_TABLE = [
+    ("initiated", Status.INITIATED),
+    ("queued", Status.INITIATED),
+    ("ringing", Status.RINGING),
+    ("in-progress", Status.IN_PROGRESS),
+    ("answered", Status.ANSWERED),
+    ("completed", Status.COMPLETED),
+    ("no-answer", Status.NO_ANSWER),
+    ("busy", Status.BUSY),
+    ("failed", Status.FAILED),
+    ("canceled", Status.CANCELED),
+    ("rejected", Status.BUSY),
+    ("expired", Status.FAILED),
+]
+
+
+@pytest.mark.parametrize("raw, expected", STATUS_TABLE)
 def test_status_callback_maps_to_the_normalized_statuses(raw, expected):
     data = {"CallId": "CA9f8e", "CallStatus": raw, "Duration": "12"}
     pii = {"From": "07012340001", "To": "01012345678", "SipResponseCode": "486"}
     parsed = _provider().parse_status_callback({**data, **pii})
     assert parsed["status"] == expected
     assert (parsed["call_id"], parsed["duration"]) == ("CA9f8e", "12")
-    # The callee's number stays out of the run log; the failure detail stays in.
     assert parsed["extra"] == {**data, "SipResponseCode": "486"}
+
+
+CLOSES_THE_RUN = {
+    "initiated": False,
+    "queued": False,
+    "ringing": False,
+    "in-progress": False,
+    "answered": False,
+    "completed": True,
+    "no-answer": True,
+    "busy": True,
+    "failed": True,
+    "canceled": True,
+    "rejected": True,
+    "expired": True,
+}
+
+
+@pytest.mark.parametrize("raw", [raw for raw, _ in STATUS_TABLE])
+async def test_a_vendor_status_closes_the_run_only_once_the_call_has_ended(
+    raw, no_disposition_mapping
+):
+    run = SimpleNamespace(
+        id=42,
+        campaign_id=None,
+        queued_run_id=None,
+        state=WorkflowRunState.INITIALIZED.value,
+        is_completed=False,
+        logs={"telephony_status_callbacks": []},
+        gathered_context=None,
+        workflow=SimpleNamespace(organization_id=11),
+    )
+    data = {"CallId": "CA9f8e", "CallStatus": raw, "Duration": "12"}
+    update = StatusCallbackRequest(**_provider().parse_status_callback(data))
+
+    with (
+        patch(f"{PROCESSOR}.db_client") as db,
+        patch(f"{PROCESSOR}.campaign_call_dispatcher") as dispatcher,
+        patch(f"{PROCESSOR}.enqueue_job", AsyncMock()),
+    ):
+        db.get_workflow_run_by_id = AsyncMock(return_value=run)
+        db.update_workflow_run = AsyncMock()
+        dispatcher.release_call_slot = AsyncMock(return_value=True)
+        await _process_status_update(42, update)
+
+    updates = [call.kwargs for call in db.update_workflow_run.await_args_list]
+    closing = [u for u in updates if u.get("is_completed") is True]
+    if CLOSES_THE_RUN[raw]:
+        assert [u["state"] for u in closing] == [WorkflowRunState.COMPLETED.value]
+        dispatcher.release_call_slot.assert_awaited_once_with(42)
+    else:
+        assert len(updates) == 1 and not closing
+        dispatcher.release_call_slot.assert_not_awaited()
+
+
+def test_an_unknown_status_is_passed_through_raw():
+    parsed = _provider().parse_status_callback(
+        {"CallId": "CA9f8e", "CallStatus": "awaiting_caller"}
+    )
+    assert parsed["status"] == "awaiting_caller"
 
 
 def _request(url, params, signature):

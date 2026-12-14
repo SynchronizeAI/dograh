@@ -9,6 +9,7 @@ import pytest
 from fastapi import BackgroundTasks, HTTPException
 
 from api.enums import TelephonyCallStatus as Status
+from api.enums import WorkflowRunState
 from api.services.telephony.providers.koreaaitel import SPEC, _config_loader
 from api.services.telephony.providers.koreaaitel import routes as status_routes
 from api.services.telephony.providers.koreaaitel.provider import (
@@ -18,11 +19,12 @@ from api.services.telephony.providers.koreaaitel.provider import (
 )
 from api.services.telephony.providers.twilio import routes as twiml_routes
 from api.services.telephony.status_processor import (
-    IN_FLIGHT_STATUSES,
-    TERMINAL_NOT_CONNECTED_STATUSES,
+    StatusCallbackRequest,
+    _process_status_update,
 )
 
 PKG = "api.services.telephony.providers.koreaaitel.provider"
+PROCESSOR = "api.services.telephony.status_processor"
 SECRET = "whsec_test"
 NUMBERS = ["+827012340001", "+827012340002"]
 BASE = "https://dograh.example/api/v1/telephony"
@@ -84,6 +86,7 @@ async def test_initiate_call_posts_the_documented_request():
             "Record": False,
         },
     }
+    assert session.post.call_args.kwargs["json"]["Record"] is False
     assert (result.call_id, result.status) == ("CA9f8e", "queued")
     assert result.caller_number == NUMBERS[1]  # Dograh's own E.164 form
     assert result.provider_metadata == {"call_id": "CA9f8e"}
@@ -197,10 +200,57 @@ def test_status_callback_maps_to_the_normalized_statuses(raw, expected):
     assert parsed["extra"] == {**data, "SipResponseCode": "486"}
 
 
-@pytest.mark.parametrize("raw, expected", STATUS_TABLE)
-def test_every_mapped_status_is_one_the_run_processor_handles(raw, expected):
-    handled = TERMINAL_NOT_CONNECTED_STATUSES | IN_FLIGHT_STATUSES | {Status.COMPLETED}
-    assert expected in handled
+CLOSES_THE_RUN = {
+    "initiated": False,
+    "queued": False,
+    "ringing": False,
+    "in-progress": False,
+    "answered": False,
+    "completed": True,
+    "no-answer": True,
+    "busy": True,
+    "failed": True,
+    "canceled": True,
+    "rejected": True,
+    "expired": True,
+}
+
+
+@pytest.mark.parametrize("raw", [raw for raw, _ in STATUS_TABLE])
+async def test_a_vendor_status_closes_the_run_only_once_the_call_has_ended(
+    raw, no_disposition_mapping
+):
+    run = SimpleNamespace(
+        id=42,
+        campaign_id=None,
+        queued_run_id=None,
+        state=WorkflowRunState.INITIALIZED.value,
+        is_completed=False,
+        logs={"telephony_status_callbacks": []},
+        gathered_context=None,
+        workflow=SimpleNamespace(organization_id=11),
+    )
+    data = {"CallId": "CA9f8e", "CallStatus": raw, "Duration": "12"}
+    update = StatusCallbackRequest(**_provider().parse_status_callback(data))
+
+    with (
+        patch(f"{PROCESSOR}.db_client") as db,
+        patch(f"{PROCESSOR}.campaign_call_dispatcher") as dispatcher,
+        patch(f"{PROCESSOR}.enqueue_job", AsyncMock()),
+    ):
+        db.get_workflow_run_by_id = AsyncMock(return_value=run)
+        db.update_workflow_run = AsyncMock()
+        dispatcher.release_call_slot = AsyncMock(return_value=True)
+        await _process_status_update(42, update)
+
+    updates = [call.kwargs for call in db.update_workflow_run.await_args_list]
+    closing = [u for u in updates if u.get("is_completed") is True]
+    if CLOSES_THE_RUN[raw]:
+        assert [u["state"] for u in closing] == [WorkflowRunState.COMPLETED.value]
+        dispatcher.release_call_slot.assert_awaited_once_with(42)
+    else:
+        assert len(updates) == 1 and not closing
+        dispatcher.release_call_slot.assert_not_awaited()
 
 
 def test_an_unknown_status_is_passed_through_raw():

@@ -164,6 +164,9 @@ def create_agent_worker(
         # The call pipeline owns the call timer and the idle watchdog; a child
         # that also ran them would end the call on its own schedule.
         enable_heartbeats=False,
+        # The TTS performs the expression tags the LLM writes; until it writes
+        # none this changes nothing the caller hears.
+        enable_expressive_conversation=True,
     )
     if audio_config:
         params.audio_in_sample_rate = audio_config.transport_in_sample_rate
@@ -288,6 +291,7 @@ def create_pipeline_task(
         send_initial_empty_metrics=False,
         enable_heartbeats=True,
         start_metadata={"workflow_run_id": workflow_run_id},
+        enable_expressive_conversation=True,
     )
 
     # If audio_config is provided, set the audio sample rates

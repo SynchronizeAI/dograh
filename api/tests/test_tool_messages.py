@@ -18,9 +18,9 @@ from pydantic import TypeAdapter, ValidationError
 from api.schemas.tool import CreateToolRequest, ToolMessages
 from api.services.pipecat.speech_playback import PlaybackOutcome, SpeechPlaybackTracker
 from api.services.tool_management import ToolManagementError, validate_tool_references
-from api.services.workflow.tool_execution import ToolExecutionOwner
-from api.services.workflow.pipecat_engine import PipecatEngine
 from api.services.workflow.agent_runtime import AgentRuntime
+from api.services.workflow.pipecat_engine import PipecatEngine
+from api.services.workflow.tool_execution import ToolExecutionOwner
 from api.services.workflow.tool_messages import tool_messages
 
 
@@ -394,6 +394,28 @@ async def test_selects_one_variant_and_audio_uses_recording_primary_key(
     release.set()
     await execution.task
     assert harness.spoken.empty()
+
+
+@pytest.mark.asyncio
+async def test_a_repeated_call_does_not_speak_the_same_line_twice(harness, monkeypatch):
+    monkeypatch.setattr(
+        "api.services.workflow.tool_messages.random.choice",
+        lambda variants: variants[0],
+    )
+    messages = TypeAdapter(ToolMessages).validate_python(
+        [
+            {"event": "start", "type": "text", "text": "One moment."},
+            {"event": "start", "type": "text", "text": "Just a moment."},
+        ]
+    )
+    first, release = harness.start("first", messages)
+    assert await harness.next_message() == "One moment."
+    release.set()
+    await first.task
+    second, release = harness.start("second", messages)
+    assert await harness.next_message() == "Just a moment."
+    release.set()
+    await second.task
 
 
 def test_runtime_reads_only_canonical_messages():

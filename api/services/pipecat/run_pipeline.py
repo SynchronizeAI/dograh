@@ -33,6 +33,7 @@ from api.services.observability.active_calls import (
 )
 from api.services.pipecat.agent_bridge import AgentBridgeProcessor
 from api.services.pipecat.agent_generation_processor import AgentGenerationProcessor
+from api.services.pipecat.repetition_watchdog import RepetitionWatchdogProcessor
 from api.services.pipecat.agent_runtime_factory import (
     AgentGenerationCallbacks,
     AgentRuntimeFactory,
@@ -1280,6 +1281,18 @@ async def _run_pipeline_impl(
             )
         )
 
+    # One watchdog rides with the call, so its memory spans every agent
+    # visit in a cascade and the whole conversation in a realtime call.
+    repetition_watchdog = RepetitionWatchdogProcessor(
+        language=(
+            getattr(getattr(user_config, "realtime", None), "language", None)
+            if is_realtime
+            else None
+        )
+        or getattr(getattr(user_config, "tts", None), "language", None)
+        or getattr(getattr(user_config, "stt", None), "language", None),
+    )
+
     # Build the pipeline
     if is_realtime:
         pipeline = build_realtime_pipeline(
@@ -1298,6 +1311,7 @@ async def _run_pipeline_impl(
             pipeline_metrics_aggregator,
             termination_funnel,
             opening_input=engine.opening.input_gate,
+            repetition_watchdog=repetition_watchdog,
         )
     else:
         pipeline = build_pipeline(
@@ -1324,6 +1338,7 @@ async def _run_pipeline_impl(
             termination_funnel,
             answer_supervisor=answer_supervisor,
             opening_input=engine.opening.input_gate,
+            repetition_watchdog=repetition_watchdog,
         )
 
     # Create pipeline task with audio configuration

@@ -13,6 +13,8 @@ from typing import Any
 
 from pipecat.processors.aggregators.llm_context import LLMContext
 
+from api.services.pipecat.repetition_watchdog import RepetitionNoteMessage
+
 HANDOFF_CONTEXT_PREFIX = (
     "The following is the conversation with previous agents on this call. "
     "It is historical context, not new caller speech or your own previous replies. "
@@ -60,6 +62,8 @@ def _transcript_turns(
     for message in messages:
         if isinstance(message, HandoffMessage):
             turns.append(message.transcript)
+            continue
+        if isinstance(message, RepetitionNoteMessage):
             continue
         if not isinstance(message, dict) or message.get("role") not in (
             "user",

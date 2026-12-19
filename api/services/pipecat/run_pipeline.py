@@ -33,6 +33,7 @@ from api.services.observability.active_calls import (
 )
 from api.services.pipecat.agent_bridge import AgentBridgeProcessor
 from api.services.pipecat.agent_generation_processor import AgentGenerationProcessor
+from api.services.pipecat.backchannel_monitor import BackchannelMonitorProcessor
 from api.services.pipecat.repetition_watchdog import RepetitionWatchdogProcessor
 from api.services.pipecat.agent_runtime_factory import (
     AgentGenerationCallbacks,
@@ -1314,6 +1315,31 @@ async def _run_pipeline_impl(
             repetition_watchdog=repetition_watchdog,
         )
     else:
+        # A caller monologue that runs long gets one quiet acknowledgment
+        # through the call's own speech lane. Realtime calls speak in the
+        # provider's own voice, so only the cascade wires the monitor.
+        def backchannel_can_queue():
+            agent = engine.active_agent
+            return agent is not None and engine.agent_can_act(agent)
+
+        backchannel_monitor = BackchannelMonitorProcessor(
+            speak=lambda text: engine.queue_speech(
+                text,
+                mute_user=False,
+                interrupt_on_user_speech=False,
+                can_queue=backchannel_can_queue,
+            ),
+            # Answer sensing covers voicemail and IVR greetings: a machine
+            # talking is not a caller monologue to acknowledge.
+            speech_busy=lambda: bool(engine.speech_playback.pending)
+            or engine._bot_is_speaking
+            or bool(
+                engine.answer_supervisor and engine.answer_supervisor.blocks_workflow
+            ),
+            language=getattr(getattr(user_config, "tts", None), "language", None)
+            or getattr(getattr(user_config, "stt", None), "language", None),
+        )
+
         pipeline = build_pipeline(
             transport,
             stt,
@@ -1322,6 +1348,7 @@ async def _run_pipeline_impl(
             assistant_context_aggregator,
             call_monitor_processor,
             [
+                backchannel_monitor,
                 AgentBridgeProcessor(
                     bus=worker_runner.bus,
                     worker_name=call_worker_name,

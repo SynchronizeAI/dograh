@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import weakref
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
@@ -18,6 +19,33 @@ if TYPE_CHECKING:
 
 
 _messages_adapter = TypeAdapter(ToolMessages)
+
+_LAST_SPOKEN: weakref.WeakKeyDictionary[PipecatEngine, dict[tuple[str, ...], str]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _variant_name(message: ToolMessage) -> str:
+    return (
+        f"audio:{message.recording_id}"
+        if message.type == "audio"
+        else f"text:{message.text}"
+    )
+
+
+def choose_variant(engine: PipecatEngine, variants: ToolMessages) -> ToolMessage:
+    """One variant at random, never the one this call spoke last from the same set: a
+    repeated tool call does not hear the same waiting line twice in a row."""
+    if len(variants) == 1:
+        return variants[0]
+    key = tuple(_variant_name(message) for message in variants)
+    spoken = _LAST_SPOKEN.setdefault(engine, {})
+    fresh = [
+        message for message in variants if _variant_name(message) != spoken.get(key)
+    ] or list(variants)
+    chosen = random.choice(fresh)
+    spoken[key] = _variant_name(chosen)
+    return chosen
 
 
 def tool_messages(definition: dict[str, Any] | None) -> ToolMessages:
@@ -99,7 +127,7 @@ class ToolMessageSession:
         if not self.can_speak():
             return
         speech = await self.engine.queue_speech(
-            **speech_source(random.choice(variants)),
+            **speech_source(choose_variant(self.engine, variants)),
             mute_user=False,
             interrupt_on_user_speech=True,
             origin_agent=self.agent,

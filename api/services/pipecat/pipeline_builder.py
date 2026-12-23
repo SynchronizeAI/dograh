@@ -46,6 +46,7 @@ def build_pipeline(
     answer_supervisor=None,
     opening_input=None,
     repetition_watchdog=None,
+    caller_audio_hold=None,
 ):
     """Build the call pipeline: everything that lives for the whole call.
 
@@ -73,6 +74,7 @@ def build_pipeline(
     processors = [
         transport.input(),  # Transport user input
         termination_funnel,
+        caller_audio_hold,
         stt,
     ]
 
@@ -225,6 +227,7 @@ def build_realtime_pipeline(
     termination_funnel,
     opening_input=None,
     repetition_watchdog=None,
+    caller_audio_hold=None,
 ):
     """Build a pipeline for realtime (speech-to-speech) LLM services.
 
@@ -237,6 +240,7 @@ def build_realtime_pipeline(
     processors = [
         transport.input(),
         termination_funnel,
+        *([caller_audio_hold] if caller_audio_hold is not None else []),
         *([opening_input] if opening_input is not None else []),
         user_context_aggregator,
         *([repetition_watchdog] if repetition_watchdog is not None else []),

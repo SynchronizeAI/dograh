@@ -27,10 +27,13 @@ deterministic and the synthesised audio length is short.
 """
 
 import asyncio
+from copy import deepcopy
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from pipecat.frames.frames import TranscriptionFrame
+from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.audio.vad.vad_analyzer import VADState
+from pipecat.frames.frames import InputAudioRawFrame, TranscriptionFrame
 from pipecat.tests.mock_transport import MockTransport
 from pipecat.transports.base_transport import TransportParams
 from pipecat.utils.time import time_now_iso8601
@@ -352,3 +355,103 @@ async def test_text_greeting_speaks_then_user_transcript_triggers_end_call(
             "pipeline likely hung. Check earlier debug logs for the last frame "
             "to reach the pipeline."
         ) from e
+
+
+class OtherSide:
+    def __init__(self):
+        self.state = VADState.SPEAKING
+        self.heard = asyncio.Event()
+
+    def set_sample_rate(self, sample_rate):
+        pass
+
+    async def analyze_audio(self, audio):
+        self.heard.set()
+        return self.state
+
+    async def cleanup(self):
+        pass
+
+
+@pytest.fixture
+async def placed_call_setup(db_session, async_session):
+    definition = deepcopy(WORKFLOW_DEFINITION)
+    definition["nodes"][0]["data"] |= {
+        "delayed_start": True,
+        "delayed_start_duration": 2.0,
+    }
+    return await create_workflow_run_rows(
+        db_session,
+        async_session,
+        workflow_definition=definition,
+        name_prefix="Placed Call Greeting Integration",
+        provider_id_suffix="placed-call-greeting",
+    )
+
+
+@pytest.mark.asyncio
+async def test_delayed_greeting_waits_until_the_other_side_stops_talking(
+    placed_call_setup,
+):
+    workflow_run, user, workflow = placed_call_setup
+    other_side = OtherSide()
+
+    def detector(*, params):
+        return (
+            other_side if params.stop_secs > 0.5 else SileroVADAnalyzer(params=params)
+        )
+
+    tts = MockTTSService(mock_audio_duration_ms=50, frame_delay=0)
+    transport = MockTransport(
+        TransportParams(
+            audio_in_enabled=True,
+            audio_out_enabled=True,
+            audio_out_end_silence_secs=0,
+        )
+    )
+    captured_task: list = []
+    frame = InputAudioRawFrame(bytes(640), 16000, 1)
+
+    with (
+        patch_run_pipeline_externals(
+            captured_task, llm=MockLLMService(mock_steps=[]), tts=tts
+        ),
+        patch(
+            "api.services.pipecat.run_pipeline.SileroVADAnalyzer", side_effect=detector
+        ),
+        patch(
+            "api.services.pipecat.run_pipeline.get_ws_sender", return_value=AsyncMock()
+        ),
+    ):
+        run_task = asyncio.create_task(
+            _run_pipeline(
+                transport=transport,
+                workflow_id=workflow.id,
+                workflow_run_id=workflow_run.id,
+                user_id=user.id,
+                audio_config=create_audio_config(WorkflowRunMode.SMALLWEBRTC.value),
+                user_provider_id=user.provider_id,
+            )
+        )
+        try:
+            assert await _wait_for(lambda: bool(captured_task), timeout=30.0)
+            pipeline_task = captured_task[0]
+            await wait_for_pipeline_worker_started(
+                pipeline_task, timeout=30.0, run_task=run_task
+            )
+            context = _find_processor_by_class_name(
+                pipeline_task, "LLMAssistantAggregator"
+            ).context
+            await pipeline_task.queue_frame(frame)
+            await asyncio.wait_for(other_side.heard.wait(), 30)
+            await asyncio.sleep(3.0)
+            assert not _greeting_in_assistant_context(context)
+            other_side.state = VADState.QUIET
+            await pipeline_task.queue_frame(InputAudioRawFrame(bytes(640), 16000, 1))
+            assert await _wait_for(
+                lambda: _greeting_in_assistant_context(context), timeout=30.0
+            )
+        finally:
+            if captured_task:
+                await captured_task[0].cancel()
+            await asyncio.wait_for(run_task, 30)

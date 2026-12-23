@@ -1,4 +1,4 @@
-"""Call-owned opening deadline, input retention, and preparation tasks."""
+"""Call-owned opening deadline, input hold and retention, and preparation tasks."""
 
 import asyncio
 from collections import deque
@@ -44,6 +44,33 @@ class OpeningDeadline:
         return False
 
 
+class CallerAudioHold(FrameProcessor):
+    def __init__(self, greeted: asyncio.Event, *, quiet=None, vad=None):
+        super().__init__()
+        self._greeted = greeted
+        self._quiet = quiet
+        self._vad = vad
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, StartFrame) and self._vad:
+            self._vad.set_sample_rate(frame.audio_in_sample_rate)
+        if isinstance(frame, InputAudioRawFrame) and not self._greeted.is_set():
+            if self._vad:
+                state = await self._vad.analyze_audio(frame.audio)
+                if state in (VADState.SPEAKING, VADState.STOPPING):
+                    self._quiet.clear()
+                else:
+                    self._quiet.set()
+            frame.audio = bytes(len(frame.audio))
+        await self.push_frame(frame, direction)
+
+    async def cleanup(self):
+        if self._vad:
+            await self._vad.cleanup()
+        await super().cleanup()
+
+
 class OpeningInputGate(FrameProcessor):
     """Retain caller input before opening, without blocking lifecycle frames.
 
@@ -52,10 +79,8 @@ class OpeningInputGate(FrameProcessor):
     of silently losing speech. The gate is released once, in arrival order.
     """
 
-    def __init__(self, *, vad=None, capture_audio=None, max_audio_seconds: float = 90):
+    def __init__(self, *, capture_audio=None, max_audio_seconds: float = 90):
         super().__init__()
-        self.heard_speech = False
-        self._vad = vad
         self._capture_audio = capture_audio
         self._max_audio_seconds = max_audio_seconds
         self._audio_seconds = 0.0
@@ -68,8 +93,6 @@ class OpeningInputGate(FrameProcessor):
         await super().process_frame(frame, direction)
         if isinstance(frame, (CancelFrame, EndFrame, StopFrame)):
             self.close()
-        if isinstance(frame, StartFrame) and self._vad:
-            self._vad.set_sample_rate(frame.audio_in_sample_rate)
         retained = (
             isinstance(
                 frame,
@@ -102,18 +125,6 @@ class OpeningInputGate(FrameProcessor):
                 self._audio_seconds += len(frame.audio) / (
                     frame.sample_rate * frame.num_channels * 2
                 )
-                if self._vad and not self.heard_speech:
-                    state = await self._vad.analyze_audio(frame.audio)
-                    if self._closed:
-                        return
-                    self.heard_speech = state in (VADState.SPEAKING, VADState.STOPPING)
-            elif isinstance(
-                frame, (ProposedUserStartedSpeakingFrame, VADUserStartedSpeakingFrame)
-            ) or (
-                isinstance(frame, (TranscriptionFrame, InterimTranscriptionFrame))
-                and frame.text.strip()
-            ):
-                self.heard_speech = True
             if (
                 self._audio_seconds > self._max_audio_seconds
                 or len(self._frames) >= 10000
@@ -147,8 +158,6 @@ class OpeningInputGate(FrameProcessor):
 
     async def cleanup(self):
         self.close()
-        if self._vad:
-            await self._vad.cleanup()
         await super().cleanup()
 
 
@@ -156,6 +165,9 @@ class CallOpening:
     def __init__(self):
         self.deadline = OpeningDeadline()
         self.input_gate: OpeningInputGate | None = None
+        self.greeted = asyncio.Event()
+        self.quiet = asyncio.Event()
+        self.quiet.set()
         self._preparation: set[asyncio.Task] = set()
 
     def prepare(self, coroutine) -> None:

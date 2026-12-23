@@ -183,6 +183,7 @@ async def _play_opening(engine, supervisor, *, provisional, context=None, replay
             "opening_notice_failed", abort_immediately=True
         )
         return None, talkover_state
+    engine.opening.greeted.set()
     if provisional:
         supervisor.opening_finished()
     return (speech if heard else None), talkover_state

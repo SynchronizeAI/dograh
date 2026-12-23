@@ -404,18 +404,19 @@ async def test_input_waits_for_readiness_and_protected_playback_in_both_pipeline
             retained.push_frame.assert_not_awaited()
             speech.wait.assert_not_awaited()
             input_ready.set()
-        if not allow_interrupt:
-            await asyncio.wait_for(playback_entered.wait(), 1)
-            retained.push_frame.assert_not_awaited()
-            speech.finish(PlaybackOutcome.PLAYED)
+        await asyncio.wait_for(playback_entered.wait(), 1)
+        retained.push_frame.assert_not_awaited()
+        assert not engine.opening.greeted.is_set()
+        speech.finish(PlaybackOutcome.PLAYED)
         await asyncio.wait_for(release, 1)
+        assert engine.opening.greeted.is_set()
         retained.push_frame.assert_awaited_once_with(audio, D)
         engine.wait_for_generation_ready.assert_awaited_once()
         if realtime:
             engine.active_agent.llm.wait_for_input_ready.assert_awaited_once()
         else:
             engine.active_agent.llm.wait_for_input_ready.assert_not_awaited()
-        assert speech.wait.await_count == int(not allow_interrupt)
+        speech.wait.assert_awaited_once()
     finally:
         release.cancel()
         await asyncio.gather(release, return_exceptions=True)

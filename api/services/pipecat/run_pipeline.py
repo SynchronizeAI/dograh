@@ -40,7 +40,7 @@ from api.services.pipecat.agent_runtime_factory import (
     AgentRuntimeFactory,
 )
 from api.services.pipecat.audio_config import AudioConfig, create_audio_config
-from api.services.pipecat.call_opening import OpeningInputGate
+from api.services.pipecat.call_opening import CallerAudioHold, OpeningInputGate
 from api.services.pipecat.event_handlers import (
     register_audio_data_handler,
     register_event_handlers,
@@ -1295,6 +1295,7 @@ async def _run_pipeline_impl(
     )
 
     # Build the pipeline
+    caller_audio_hold = CallerAudioHold(engine.opening.greeted)
     if is_realtime:
         pipeline = build_realtime_pipeline(
             transport,
@@ -1313,6 +1314,7 @@ async def _run_pipeline_impl(
             termination_funnel,
             opening_input=engine.opening.input_gate,
             repetition_watchdog=repetition_watchdog,
+            caller_audio_hold=caller_audio_hold,
         )
     else:
         # A caller monologue that runs long gets one quiet acknowledgment
@@ -1366,6 +1368,7 @@ async def _run_pipeline_impl(
             answer_supervisor=answer_supervisor,
             opening_input=engine.opening.input_gate,
             repetition_watchdog=repetition_watchdog,
+            caller_audio_hold=caller_audio_hold,
         )
 
     # Create pipeline task with audio configuration

@@ -1,4 +1,4 @@
-"""Call-owned opening deadline, input retention, and preparation tasks."""
+"""Call-owned opening deadline, input hold and retention, and preparation tasks."""
 
 import asyncio
 from collections import deque
@@ -42,6 +42,18 @@ class OpeningDeadline:
         except TimeoutError:
             return not self.closed.is_set()
         return False
+
+
+class CallerAudioHold(FrameProcessor):
+    def __init__(self, greeted: asyncio.Event):
+        super().__init__()
+        self._greeted = greeted
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, InputAudioRawFrame) and not self._greeted.is_set():
+            frame.audio = bytes(len(frame.audio))
+        await self.push_frame(frame, direction)
 
 
 class OpeningInputGate(FrameProcessor):
@@ -156,6 +168,7 @@ class CallOpening:
     def __init__(self):
         self.deadline = OpeningDeadline()
         self.input_gate: OpeningInputGate | None = None
+        self.greeted = asyncio.Event()
         self._preparation: set[asyncio.Task] = set()
 
     def prepare(self, coroutine) -> None:

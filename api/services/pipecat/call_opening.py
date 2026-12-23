@@ -5,7 +5,6 @@ from collections import deque
 
 from loguru import logger
 
-from pipecat.audio.vad.vad_analyzer import VADState
 from pipecat.frames.frames import (
     CancelFrame,
     EndFrame,
@@ -14,7 +13,6 @@ from pipecat.frames.frames import (
     InterimTranscriptionFrame,
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
-    StartFrame,
     StopFrame,
     TranscriptionFrame,
     VADUserStartedSpeakingFrame,
@@ -64,10 +62,8 @@ class OpeningInputGate(FrameProcessor):
     of silently losing speech. The gate is released once, in arrival order.
     """
 
-    def __init__(self, *, vad=None, capture_audio=None, max_audio_seconds: float = 90):
+    def __init__(self, *, capture_audio=None, max_audio_seconds: float = 90):
         super().__init__()
-        self.heard_speech = False
-        self._vad = vad
         self._capture_audio = capture_audio
         self._max_audio_seconds = max_audio_seconds
         self._audio_seconds = 0.0
@@ -80,8 +76,6 @@ class OpeningInputGate(FrameProcessor):
         await super().process_frame(frame, direction)
         if isinstance(frame, (CancelFrame, EndFrame, StopFrame)):
             self.close()
-        if isinstance(frame, StartFrame) and self._vad:
-            self._vad.set_sample_rate(frame.audio_in_sample_rate)
         retained = (
             isinstance(
                 frame,
@@ -114,18 +108,6 @@ class OpeningInputGate(FrameProcessor):
                 self._audio_seconds += len(frame.audio) / (
                     frame.sample_rate * frame.num_channels * 2
                 )
-                if self._vad and not self.heard_speech:
-                    state = await self._vad.analyze_audio(frame.audio)
-                    if self._closed:
-                        return
-                    self.heard_speech = state in (VADState.SPEAKING, VADState.STOPPING)
-            elif isinstance(
-                frame, (ProposedUserStartedSpeakingFrame, VADUserStartedSpeakingFrame)
-            ) or (
-                isinstance(frame, (TranscriptionFrame, InterimTranscriptionFrame))
-                and frame.text.strip()
-            ):
-                self.heard_speech = True
             if (
                 self._audio_seconds > self._max_audio_seconds
                 or len(self._frames) >= 10000
@@ -159,8 +141,6 @@ class OpeningInputGate(FrameProcessor):
 
     async def cleanup(self):
         self.close()
-        if self._vad:
-            await self._vad.cleanup()
         await super().cleanup()
 
 

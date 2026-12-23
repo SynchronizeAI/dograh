@@ -287,12 +287,8 @@ def register_event_handlers(
             window_ms = resolve_listening_window_ms(start_node)
             if not await engine.opening.deadline.wait(window_ms):
                 return
-            gate = engine.opening.input_gate
-            caller_first = bool(
-                engine._is_realtime and window_ms and gate and gate.heard_speech
-            )
             logger.info(
-                "Opening window released: window_ms={} elapsed_ms={} path={}",
+                "Opening window released: window_ms={} elapsed_ms={}",
                 window_ms,
                 round(
                     (
@@ -301,15 +297,7 @@ def register_event_handlers(
                     )
                     * 1000
                 ),
-                "caller_first" if caller_first else "silent",
             )
-            if caller_first:
-                if not await engine.wait_for_generation_ready():
-                    return
-                await engine._open_realtime_after_recorded_greeting(None)
-                engine.call_monitor.activate()
-                engine.opening.prepare(engine.release_opening_input())
-                return
             greeting = engine.get_start_greeting()
             recorded = greeting and greeting[0] in {"audio", "audio_recording_id"}
             if not recorded and not await engine.wait_for_generation_ready():
@@ -320,7 +308,7 @@ def register_event_handlers(
                 previous_node_id=None,
                 generate_if_no_greeting=True,
             )
-            if gate is not None:
+            if engine.opening.input_gate is not None:
                 engine.opening.prepare(engine.release_opening_input(opening.playback))
 
     @transport.event_handler("on_client_connected")

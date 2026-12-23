@@ -5,7 +5,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from pipecat.audio.vad.vad_analyzer import VADState
 from pipecat.frames.frames import (
     CancelFrame,
     EndFrame,
@@ -32,7 +31,6 @@ from pipecat.turns.user_stop import ExternalUserTurnStopStrategy
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 
 from api.services.pipecat.call_opening import OpeningInputGate
-from api.services.pipecat.run_pipeline import _create_opening_input_gate
 from api.services.pipecat.speech_playback import PlaybackOutcome
 from api.services.workflow.pipecat_engine import PipecatEngine
 from api.tests.test_call_start_sequence import Call
@@ -93,39 +91,6 @@ async def test_delayed_start_waits_and_closing_prevents_opening(monkeypatch, rea
 
 
 @pytest.mark.asyncio
-async def test_realtime_caller_first_hands_retained_audio_to_the_provider(
-    monkeypatch,
-):
-    call = Call(monkeypatch, fetch_task=None, is_child=False)
-    engine = call.engine
-    engine._is_realtime = True
-    engine.active_agent.workflow.nodes["start"] = SimpleNamespace(
-        delayed_start=True,
-        delayed_start_duration=0.01,
-    )
-    engine.opening.input_gate = retained = gate()
-    retained._vad = SimpleNamespace(
-        analyze_audio=AsyncMock(return_value=VADState.SPEAKING)
-    )
-    audio = InputAudioRawFrame(b"\x01\x02" * 320, 16000, 1)
-    await retained.process_frame(audio, D)
-    service = SimpleNamespace(
-        handle_prerecorded_greeting=AsyncMock(),
-        wait_for_input_ready=AsyncMock(),
-    )
-    engine.active_agent.llm = service
-    await asyncio.wait_for(await call.ready(), 1)
-    async with asyncio.timeout(1):
-        while retained.push_frame.await_count != 1:
-            await asyncio.sleep(0)
-    engine.queue_node_opening.assert_not_awaited()
-    assert retained.push_frame.await_args_list[0].args[0] is audio
-    service.handle_prerecorded_greeting.assert_awaited_once_with(engine.context, None)
-    service.wait_for_input_ready.assert_awaited_once()
-    await engine.opening.close()
-
-
-@pytest.mark.asyncio
 async def test_provider_readiness_timeout_ends_call_and_retains_input_until_cleanup(
     monkeypatch,
 ):
@@ -142,73 +107,6 @@ async def test_provider_readiness_timeout_ends_call_and_retains_input_until_clea
     engine.end_call_with_reason.assert_awaited_once_with("pipeline_error")
     retained.push_frame.assert_not_awaited()
     await engine.opening.close()
-
-
-@pytest.mark.parametrize("speaking", [False, True])
-@pytest.mark.asyncio
-async def test_realtime_opening_detects_caller_audio_before_delayed_transcription(
-    monkeypatch, speaking
-):
-    call = Call(monkeypatch, fetch_task=None, is_child=False)
-    engine = call.engine
-    engine._is_realtime = True
-    node = SimpleNamespace(
-        delayed_start=True,
-        delayed_start_duration=0.4,
-        is_start=True,
-        greeting=None,
-        greeting_type="text",
-    )
-    engine.active_agent.workflow.nodes["start"] = node
-    retained = engine.opening.input_gate = _create_opening_input_gate(
-        node, SimpleNamespace(capture_opening_audio=AsyncMock())
-    )
-    assert retained._vad is not None
-    monkeypatch.setattr(
-        retained._vad,
-        "analyze_audio",
-        AsyncMock(return_value=VADState.SPEAKING if speaking else VADState.QUIET),
-    )
-    retained.push_frame = AsyncMock()
-    engine.active_agent.llm = SimpleNamespace(
-        handle_prerecorded_greeting=AsyncMock(), wait_for_input_ready=AsyncMock()
-    )
-    try:
-        await call.transport.handlers["on_client_connected"](call.transport, None)
-        audio = InputAudioRawFrame(bytes(640), 16000, 1)
-        await retained.process_frame(audio, D)
-        retained.push_frame.assert_not_awaited()
-        # Recognition has not produced even an interim result at the deadline.
-        engine.opening.deadline.armed_at -= 0.5
-        await asyncio.wait_for(
-            call.task.handlers["on_pipeline_started"](call.task, None), 1
-        )
-        if speaking:
-            engine.queue_node_opening.assert_not_awaited()
-            async with asyncio.timeout(1):
-                while not retained.push_frame.await_count:
-                    await asyncio.sleep(0)
-            retained.push_frame.assert_awaited_once_with(audio, D)
-            transcript = TranscriptionFrame("Hello?", "caller", "")
-            await retained.process_frame(transcript, D)
-            assert retained.push_frame.await_args.args[0] is transcript
-            engine.queue_node_opening.assert_not_awaited()
-        else:
-            engine.queue_node_opening.assert_awaited_once()
-    finally:
-        await engine.opening.close()
-        await retained.cleanup()
-
-
-@pytest.mark.parametrize("delay", [None, 0])
-def test_no_listening_window_does_not_create_an_opening_vad(delay):
-    node = SimpleNamespace(
-        delayed_start=delay is not None, delayed_start_duration=delay
-    )
-    retained = _create_opening_input_gate(
-        node, SimpleNamespace(capture_opening_audio=AsyncMock())
-    )
-    assert retained._vad is None
 
 
 @pytest.mark.asyncio
@@ -273,7 +171,6 @@ async def test_cascade_retains_turn_boundaries_with_their_transcript():
     ]
     for frame in frames:
         await retained.process_frame(frame, D)
-    assert retained.heard_speech
     retained.push_frame.assert_not_awaited()
     await retained.release()
     assert [call.args[0] for call in retained.push_frame.await_args_list] == frames
@@ -424,20 +321,15 @@ async def test_input_waits_for_readiness_and_protected_playback_in_both_pipeline
         await engine.opening.close()
 
 
-@pytest.mark.parametrize("suspended_in", ["capture", "vad"])
 @pytest.mark.asyncio
-async def test_close_during_audio_preparation_cannot_retain_a_frame(suspended_in):
+async def test_close_during_audio_preparation_cannot_retain_a_frame():
     entered, resume = asyncio.Event(), asyncio.Event()
 
     async def suspended(_audio):
         entered.set()
         await resume.wait()
-        return VADState.SPEAKING
 
-    retained = OpeningInputGate(
-        capture_audio=suspended if suspended_in == "capture" else None,
-        vad=SimpleNamespace(analyze_audio=suspended) if suspended_in == "vad" else None,
-    )
+    retained = OpeningInputGate(capture_audio=suspended)
     retained.push_frame = AsyncMock()
     incoming = asyncio.create_task(
         retained.process_frame(InputAudioRawFrame(bytes(640), 16000, 1), D)
@@ -449,7 +341,6 @@ async def test_close_during_audio_preparation_cannot_retain_a_frame(suspended_in
         await asyncio.wait_for(incoming, 1)
         assert not retained._frames
         assert retained._audio_seconds == 0
-        assert not retained.heard_speech
         await retained.release()
         retained.push_frame.assert_not_awaited()
     finally:

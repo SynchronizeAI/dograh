@@ -8,7 +8,6 @@ from api.enums import WorkflowRunMode
 from api.errors.failure import mark_failure_reported
 from api.schemas.answer_supervisor import (
     resolve_answer_supervisor_config,
-    resolve_listening_window_ms,
 )
 from api.schemas.workflow_configurations import (
     DEFAULT_MAX_CALL_DURATION_SECONDS,
@@ -211,18 +210,6 @@ def _create_answer_supervisor(
         context=context,
         classify=classifier.classify,
         track_eager_user_turns=track_eager_user_turns,
-    )
-
-
-def _create_opening_input_gate(start_node, audio_buffer):
-    # The downstream aggregator cannot detect speech while this gate retains
-    # realtime audio. Cascade calls keep aggregation live behind an inference gate.
-    window_ms = resolve_listening_window_ms(start_node)
-    return OpeningInputGate(
-        capture_audio=audio_buffer.capture_opening_audio,
-        vad=SileroVADAnalyzer(params=VADParams(stop_secs=0.2))
-        if window_ms > 0
-        else None,
     )
 
 
@@ -1143,7 +1130,9 @@ async def _run_pipeline_impl(
     )
     user_mute_strategies = _create_user_mute_strategies(engine, answer_supervisor)
     if answer_supervisor is None:
-        engine.opening.input_gate = _create_opening_input_gate(start_node, audio_buffer)
+        engine.opening.input_gate = OpeningInputGate(
+            capture_audio=audio_buffer.capture_opening_audio
+        )
     user_vad_analyzer = SileroVADAnalyzer(params=VADParams(stop_secs=0.2))
 
     # Configure turn strategies based on STT provider, model, and workflow configuration

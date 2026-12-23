@@ -2,6 +2,7 @@
 
 import asyncio
 from asyncio import wait_for
+from contextlib import suppress
 from copy import deepcopy
 from typing import TYPE_CHECKING
 
@@ -111,6 +112,12 @@ async def _play_opening(engine, supervisor, *, provisional, context=None, replay
     speech = None
     heard = False
     talkover_state = 0
+    if provisional and supervisor.config.listening_window_ms:
+        with suppress(TimeoutError):
+            async with asyncio.timeout(
+                supervisor.config.machine_utterance_cap_ms / 1000
+            ):
+                await engine.opening.quiet.wait()
     try:
         for attempt in range(OPENING_TALKOVER_RETRIES + 1):
             result = await engine.queue_node_opening(

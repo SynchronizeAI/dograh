@@ -5,6 +5,7 @@ from collections import deque
 
 from loguru import logger
 
+from pipecat.audio.vad.vad_analyzer import VADState
 from pipecat.frames.frames import (
     CancelFrame,
     EndFrame,
@@ -13,6 +14,7 @@ from pipecat.frames.frames import (
     InterimTranscriptionFrame,
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
+    StartFrame,
     StopFrame,
     TranscriptionFrame,
     VADUserStartedSpeakingFrame,
@@ -43,15 +45,30 @@ class OpeningDeadline:
 
 
 class CallerAudioHold(FrameProcessor):
-    def __init__(self, greeted: asyncio.Event):
+    def __init__(self, greeted: asyncio.Event, *, quiet=None, vad=None):
         super().__init__()
         self._greeted = greeted
+        self._quiet = quiet
+        self._vad = vad
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
+        if isinstance(frame, StartFrame) and self._vad:
+            self._vad.set_sample_rate(frame.audio_in_sample_rate)
         if isinstance(frame, InputAudioRawFrame) and not self._greeted.is_set():
+            if self._vad:
+                state = await self._vad.analyze_audio(frame.audio)
+                if state in (VADState.SPEAKING, VADState.STOPPING):
+                    self._quiet.clear()
+                else:
+                    self._quiet.set()
             frame.audio = bytes(len(frame.audio))
         await self.push_frame(frame, direction)
+
+    async def cleanup(self):
+        if self._vad:
+            await self._vad.cleanup()
+        await super().cleanup()
 
 
 class OpeningInputGate(FrameProcessor):
@@ -149,6 +166,8 @@ class CallOpening:
         self.deadline = OpeningDeadline()
         self.input_gate: OpeningInputGate | None = None
         self.greeted = asyncio.Event()
+        self.quiet = asyncio.Event()
+        self.quiet.set()
         self._preparation: set[asyncio.Task] = set()
 
     def prepare(self, coroutine) -> None:

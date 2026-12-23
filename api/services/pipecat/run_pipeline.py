@@ -1284,7 +1284,14 @@ async def _run_pipeline_impl(
     )
 
     # Build the pipeline
-    caller_audio_hold = CallerAudioHold(engine.opening.greeted)
+    caller_audio_hold = CallerAudioHold(
+        engine.opening.greeted,
+        quiet=engine.opening.quiet,
+        vad=SileroVADAnalyzer(params=VADParams(stop_secs=1.0))
+        if answer_supervisor is not None
+        and answer_supervisor.config.listening_window_ms
+        else None,
+    )
     if is_realtime:
         pipeline = build_realtime_pipeline(
             transport,

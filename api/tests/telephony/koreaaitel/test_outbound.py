@@ -44,6 +44,30 @@ def _provider(**overrides) -> KoreaAITelProvider:
     return KoreaAITelProvider(config)
 
 
+@pytest.mark.parametrize(
+    "base, posted",
+    [
+        (None, "https://api.koreaaitel.com/v1/accounts/AC1a2b/calls"),
+        ("", "https://api.koreaaitel.com/v1/accounts/AC1a2b/calls"),
+        ("https://app.example/kr-ai/", "https://app.example/kr-ai/calls"),
+    ],
+)
+async def test_initiate_call_posts_to_the_configured_calls_api(base, posted):
+    session, api = _api(201, {"callId": "CA9f8e", "status": "queued"})
+    stored = {
+        "account_id": "AC1a2b",
+        "signing_secret": SECRET,
+        "api_key": "sk_test",
+        "calls_api_url": base,
+    }
+    provider = KoreaAITelProvider(
+        {**_config_loader(stored), "from_numbers": NUMBERS}
+    )
+    with api:
+        await _call(provider, from_number=NUMBERS[0])
+    assert session.post.call_args.args[0] == posted
+
+
 def _api(status: int, body: dict):
     """Mock aiohttp, so the vendor's calls API answers ``status``/``body``; no network."""
     response = MagicMock(status=status, json=AsyncMock(return_value=body))

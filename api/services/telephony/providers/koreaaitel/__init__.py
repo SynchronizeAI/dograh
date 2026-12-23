@@ -30,6 +30,7 @@ def _config_loader(value: Dict[str, Any]) -> Dict[str, Any]:
         "account_id": value.get("account_id"),
         "signing_secret": value.get("signing_secret"),
         "api_key": value.get("api_key"),
+        "calls_api_url": value.get("calls_api_url"),
         "relay_signing_secret": value.get("relay_signing_secret"),
     }
 
@@ -58,6 +59,13 @@ _UI_METADATA = ProviderUIMetadata(
             type="password",
             required=False,
             sensitive=True,
+        ),
+        ProviderUIField(
+            name="calls_api_url",
+            label="Calls API URL",
+            type="text",
+            required=False,
+            description="Places calls with POST <url>/calls instead of the 한국AI통신 API.",
         ),
         ProviderUIField(
             name="relay_signing_secret",

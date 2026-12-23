@@ -73,6 +73,7 @@ class KoreaAITelProvider(TelephonyProvider):
         self.account_id = config.get("account_id")
         self.signing_secret = config.get("signing_secret")
         self.api_key = config.get("api_key")
+        self.calls_api_url = config.get("calls_api_url")
         self.relay_signing_secret = config.get("relay_signing_secret")
         self.from_numbers = config.get("from_numbers", [])
         self.default_from_number = config.get("default_from_number")
@@ -103,7 +104,10 @@ class KoreaAITelProvider(TelephonyProvider):
             # One run on one deployment, one call: the vendor scopes keys to the account.
             "Idempotency-Key": f'"{hashlib.sha256(webhook_url.encode()).hexdigest()}"',
         }
-        url = f"https://api.koreaaitel.com/v1/accounts/{self.account_id}/calls"
+        base = self.calls_api_url or (
+            f"https://api.koreaaitel.com/v1/accounts/{self.account_id}"
+        )
+        url = f"{base.rstrip('/')}/calls"
         async with aiohttp.ClientSession() as session:
             async with session.post(url, json=body, headers=headers) as response:
                 call = await response.json()

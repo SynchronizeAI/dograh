@@ -937,8 +937,6 @@ async def handle_inbound_run(request: Request):
                 mode=provider_class.PROVIDER_NAME,
                 telephony_configuration_id=telephony_configuration_id,
             )
-            # A repeat of the request gets the same run. A run already streamed
-            # takes no second stream, so a call handed back gets a new one.
             if existing_run and existing_run.state == WorkflowRunState.INITIALIZED.value:
                 backend_endpoint, wss_backend_endpoint = await get_backend_endpoints()
                 websocket_url = ws_auth.build_media_ws_url(

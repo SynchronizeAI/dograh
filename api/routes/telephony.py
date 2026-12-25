@@ -937,7 +937,7 @@ async def handle_inbound_run(request: Request):
                 mode=provider_class.PROVIDER_NAME,
                 telephony_configuration_id=telephony_configuration_id,
             )
-            if existing_run:
+            if existing_run and existing_run.state == WorkflowRunState.INITIALIZED.value:
                 backend_endpoint, wss_backend_endpoint = await get_backend_endpoints()
                 websocket_url = ws_auth.build_media_ws_url(
                     wss_backend_endpoint,

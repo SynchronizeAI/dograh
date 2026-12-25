@@ -806,7 +806,7 @@ def _setup_koreaaitel_webhook(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("replay", [True, False])
 async def test_koreaaitel_webhook_replay_and_call_id_isolation(monkeypatch, replay):
-    run = SimpleNamespace(id=999, workflow_id=33)
+    run = SimpleNamespace(id=999, workflow_id=33, state="initialized")
     found, new_ids = ([None, run], [999]) if replay else ([None, None], [999, 1000])
     request, data, provider, db = _setup_koreaaitel_webhook(monkeypatch, found, new_ids)
     data.call_id = "CA1"
@@ -828,6 +828,20 @@ async def test_koreaaitel_webhook_replay_and_call_id_isolation(monkeypatch, repl
         call.kwargs["workflow_run_id"]
         for call in provider.start_inbound_stream.await_args_list
     ] == ([999, 999] if replay else [999, 1000])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["running", "completed"])
+async def test_koreaaitel_call_handed_back_after_its_stream_gets_a_new_run(
+    monkeypatch, state
+):
+    run = SimpleNamespace(id=999, workflow_id=33, state=state)
+    request, _, provider, _ = _setup_koreaaitel_webhook(monkeypatch, [run], [1000])
+
+    assert await handle_inbound_run(request) == "stream"
+
+    started = provider.start_inbound_stream.await_args.kwargs
+    assert started["workflow_run_id"] == 1000
 
 
 @pytest.mark.asyncio

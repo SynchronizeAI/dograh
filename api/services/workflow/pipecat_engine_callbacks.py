@@ -45,11 +45,14 @@ async def handle_user_idle(engine: "PipecatEngine", _aggregator, attempt: int) -
             interrupt_on_user_speech=True,
         )
         speech.manage_text = False
-        await engine.active_agent.speak(content, append_to_context=True)
+        await engine.active_agent.speak(
+            content, append_to_context=True, persist_to_logs=False
+        )
     else:
         speech = await engine.queue_speech(
             content,
             append_to_context=True,
+            persist_to_logs=False,
             interrupt_on_user_speech=True,
         )
     if not await speech.wait():

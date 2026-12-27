@@ -59,6 +59,7 @@ async def test_user_idle_handler_speaks_fixed_reminder(language, reminder):
     engine.queue_speech.assert_awaited_once_with(
         reminder,
         append_to_context=True,
+        persist_to_logs=False,
         interrupt_on_user_speech=True,
     )
     speech.wait.assert_awaited_once()
@@ -88,7 +89,7 @@ async def test_realtime_idle_reminder_uses_engine_speech_path():
         source=llm, interrupt_on_user_speech=True
     )
     agent.speak.assert_awaited_once_with(
-        "여보세요, 듣고 계세요?", append_to_context=True
+        "여보세요, 듣고 계세요?", append_to_context=True, persist_to_logs=False
     )
     speech.wait.assert_awaited_once()
 

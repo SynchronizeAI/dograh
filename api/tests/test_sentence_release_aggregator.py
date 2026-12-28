@@ -156,10 +156,7 @@ async def test_pipeline_issues_first_tts_request_on_terminal_punctuation_delta()
 
     pipeline = Pipeline(
         [
-            AgentGenerationProcessor(
-                sentence_release_enabled=True,
-                sentence_release_language="en",
-            ),
+            AgentGenerationProcessor(),
             tts,
         ]
     )

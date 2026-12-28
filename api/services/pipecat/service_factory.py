@@ -152,6 +152,8 @@ from pipecat.services.stt_service import STTService, STTSettings
 from pipecat.services.tts_service import TextAggregationMode
 from pipecat.services.xai.tts import XAITTSService, XAIWebsocketTTSSettings
 from pipecat.transcriptions.language import Language
+from pipecat.utils.text.alnum_utils import has_alnum
+from pipecat.utils.text.base_text_aggregator import TextType
 from pipecat.utils.types import NOT_GIVEN, NotGiven
 
 from .anthropic_spoken_tool_calls import AnthropicSpokenToolCallMixin
@@ -1637,6 +1639,7 @@ def create_tts_service(
         user_config.tts, "sentence_release_enabled", False
     )
     _enable_sentence_aggregation(primary, speech_language, sentence_release_enabled)
+    primary.add_text_transformer(_leave_out_unspeakable_text)
     policy = getattr(user_config, "tts_fallback", None)
     if policy is None or not policy.rules:
         return primary
@@ -1651,6 +1654,7 @@ def create_tts_service(
             register_campaign_errors=False,
         )
         _enable_sentence_aggregation(backup, speech_language, sentence_release_enabled)
+        backup.add_text_transformer(_leave_out_unspeakable_text)
     except Exception as exc:  # noqa: BLE001 - preserve primary when optional backup setup fails
         logger.warning(
             f"TTS fallback backup could not be constructed ({type(exc).__name__}); "
@@ -1671,6 +1675,13 @@ def _enable_sentence_aggregation(
 
 
 _enable_korean_sentence_aggregation = _enable_sentence_aggregation
+
+
+# pipecat asks the provider for any non-blank text, and counts no audio for it
+# as a failed provider.
+async def _leave_out_unspeakable_text(text: str, text_type: str) -> str:
+    # A streamed token is a fragment: its spaces and punctuation belong to words.
+    return text if text_type == TextType.TOKEN or has_alnum(text) else ""
 
 
 def _migrate_deprecated_google_model(model: str) -> str:

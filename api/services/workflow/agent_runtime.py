@@ -356,11 +356,13 @@ class AgentRuntime:
             await self._tool_execution_owner.finish()
 
     async def cancel_tools(self):
-        """Cancel workflow control; independently owned ordinary tools keep running."""
+        """Cancel workflow control and pending requests; other tools keep running."""
         self.stop_tool_messages()
         tasks = [t for t in self.tool_tasks if t is not asyncio.current_task()]
         for task in tasks:
             task.cancel()
+        if self._tool_execution_owner is not None:
+            tasks += self._tool_execution_owner.close_pending()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 

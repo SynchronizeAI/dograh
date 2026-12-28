@@ -25,6 +25,7 @@ MAX_TOOL_ROUNDS_PER_TURN = 4
 class ToolExecution:
     task: asyncio.Task[None] | None = None
     cancel_on_finish: bool = False
+    pending: bool = False  # Only waiting for an answer: safe to close.
     result: Any = None
     properties: FunctionCallResultProperties | None = None
     received_result: bool = False
@@ -46,6 +47,7 @@ class ToolExecutionOwner:
         self._executions: dict[str, ToolExecution] = {}
         self._pending: set[str] = set()
         self._message_owner: str | None = None
+        self._finishing = False
         self._tool_rounds, self._tools_before_limit = 0, None
 
     def start_round(self, context: Any) -> bool:
@@ -143,6 +145,15 @@ class ToolExecutionOwner:
             f"{self._engine._workflow_run_id}:{params.tool_call_id}"
         )
 
+        def pending() -> None:
+            execution.pending = True
+            # An open question does not keep later tools from their waiting lines.
+            self._pending.discard(params.tool_call_id)
+            if self._finishing or not self._engine.agent_can_act(self._agent):
+                raise asyncio.CancelledError  # before another request is sent
+
+        owned_params._tool_pending = pending
+
         def fail(status: str, error: str) -> None:
             execution.result = {"status": status, "retryable": False, "error": error}
             execution.properties = FunctionCallResultProperties(is_error=True)
@@ -174,6 +185,8 @@ class ToolExecutionOwner:
                 await asyncio.sleep(delay)
         except asyncio.CancelledError:
             fail("unknown", "tool_cancelled")
+            if execution.pending:
+                execution.properties.run_llm = False
             raise
         except Exception as exc:  # noqa: BLE001 - isolate failures of arbitrary tool handlers
             fail("error", "tool_internal_error")
@@ -210,10 +223,23 @@ class ToolExecutionOwner:
             if execution.messages:
                 execution.messages.stop()
 
+    def close_pending(self) -> list[asyncio.Task]:
+        """Cancel the executions that are only waiting for an answer."""
+        tasks = [
+            e.task
+            for e in self._executions.values()
+            if e.pending and e.task and not e.task.done()
+        ]
+        for task in tasks:
+            task.cancel()
+        return tasks
+
     async def finish(self) -> None:
-        """Cancel marked executions and wait for the rest."""
+        """Cancel marked and pending executions and wait for the rest."""
+        self._finishing = True
+        self.close_pending()
         for e in self._executions.values():
-            if e.cancel_on_finish and e.task and not e.task.done():
+            if e.cancel_on_finish and not e.pending and e.task and not e.task.done():
                 e.task.cancel()
         while pending := [
             e.task

@@ -4,7 +4,7 @@ import asyncio
 import json
 import re
 import weakref
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
@@ -340,7 +340,7 @@ async def execute_http_tool(
     idempotency_key: str | None = None,
     deadline_ms: int | None = None,
     return_error: bool = False,
-    on_pending: Callable[[], None] | None = None,
+    on_pending: Callable[[Any], Awaitable[None]] | None = None,
 ) -> dict[str, Any] | tuple[dict[str, Any], bool]:
     """Execute an HTTP API tool.
 
@@ -560,7 +560,11 @@ async def execute_http_tool(
                 and "x-tool-pending" in response.headers
             ):
                 break
-            on_pending()
+            try:
+                pending_data = response.json()
+            except Exception:
+                pending_data = None
+            await on_pending(pending_data)
         try:
             response_data = response.json()
         except Exception:

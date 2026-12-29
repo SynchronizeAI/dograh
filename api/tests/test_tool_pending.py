@@ -182,6 +182,28 @@ async def test_the_tool_test_screen_does_not_ask_again(server):
     assert len(server.requests) == 1
 
 
+def _waiting(words):
+    return httpx.Response(202, headers={"X-Tool-Pending": "1"}, json=words)
+
+
+@pytest.mark.asyncio
+async def test_what_is_said_while_waiting_reaches_the_model_once(ask, server):
+    first = _waiting({"message": "Sent to the company."})
+    for response in (PENDING, first, _waiting({"message": "Still."}), ANSWER):
+        server.responses.put_nowait(response)
+
+    await ask.llm.run_function_calls([call(ask.engine, "ask")])
+    await _until(lambda: len(_results(ask)) == 2)
+
+    told, answered = _results(ask)
+    assert told.result == {"message": "Sent to the company."}
+    assert not told.properties.is_final
+    assert answered.result == {"answer": "Friday works"}
+    assert await _aggregate(ask, [SleepFrame(0.02)]) == 2
+    said = [m["content"] for m in ask.engine.context.messages if m["role"] == "developer"]
+    assert ["Sent to the company." in said[0], "Friday works" in said[1]] == [True, True]
+
+
 def _hang_up(engine):
     engine.perform_final_variable_extraction = AsyncMock()
     engine.retire_agents = AsyncMock()
@@ -206,7 +228,7 @@ async def test_a_pending_request_is_closed_without_speech(ask, server, end, back
                 ask.engine, manager._create_http_tool_handler(_tool(), "ask")
             ),
         )
-    server.responses.put_nowait(PENDING)
+    server.responses.put_nowait(_waiting({"message": "Sent to the company."}))
 
     await ask.llm.run_function_calls([call(ask.engine, "ask")])
     await _until(lambda: len(server.requests) == 2)
@@ -215,7 +237,9 @@ async def test_a_pending_request_is_closed_without_speech(ask, server, end, back
         await ask.engine.finish_tool_calls()
 
     assert server.closed.is_set()
-    assert all(r.properties.run_llm is False for r in _results(ask))
+    assert all(
+        r.properties.run_llm is False for r in _results(ask) if r.properties.is_final
+    )
     assert all("answer" not in r.result for r in _results(ask))
 
 

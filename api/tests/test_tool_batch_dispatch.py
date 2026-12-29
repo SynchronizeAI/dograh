@@ -301,6 +301,7 @@ async def test_transition_waits_for_sibling_tool_result():
             "arguments": {},
             "status": "completed",
             "result": {"saved": True},
+            "caller_heard_reply": False,
         }
     ]
 

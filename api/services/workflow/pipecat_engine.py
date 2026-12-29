@@ -28,6 +28,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.pipeline.worker import PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.frame_processor import FrameProcessor
 from pipecat.services.llm_service import FunctionCallParams
 from pipecat.services.settings import LLMSettings
 from pipecat.utils.enums import EndTaskReason
@@ -104,6 +105,7 @@ from api.services.workflow.pipecat_engine_context_summarizer import (
 from api.services.workflow.pipecat_engine_custom_tools import (
     CustomToolManager,
 )
+from api.services.workflow.tool_execution import HeardReplies
 from api.services.workflow.pipecat_engine_variable_extractor import (
     ENGINE_OWNED_CONTEXT_KEYS,
     VariableExtractionManager,
@@ -265,6 +267,8 @@ class PipecatEngine:
             max_duration_end_task_callback=self.create_max_duration_callback(),
         )
         self.speech_playback.add_observer(self.call_monitor)
+        self._heard_replies = HeardReplies(self)
+        self.speech_playback.add_observer(self._heard_replies)
         self.greeting = GreetingController(
             self.speech_playback,
             lambda: self.context,
@@ -2597,6 +2601,10 @@ class PipecatEngine:
 
     def _bind_call_monitor(self, runtime: AgentRuntime) -> None:
         self.speech_playback.observe_responses(runtime.llm)
+        if isinstance(runtime.llm, FrameProcessor):
+            runtime.llm.add_event_handler(
+                "on_before_process_frame", self._heard_replies.before_process
+            )
         self.call_monitor.bind_source(
             runtime.llm, enabled=lambda: self.agent_can_generate(runtime)
         )

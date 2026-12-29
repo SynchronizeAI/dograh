@@ -468,6 +468,7 @@ class CustomToolManager:
                         idempotency_key=idempotency_key if isinstance(idempotency_key, str) else None,
                         deadline_ms=remaining,
                         return_error=True,
+                        on_pending=getattr(function_call_params, "_tool_pending", None),
                     )
 
                 if is_error:

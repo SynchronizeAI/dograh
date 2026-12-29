@@ -113,10 +113,12 @@ def build_handoff_snapshot(
 
 
 def complete_handoff_message(
-    context: LLMContext, snapshot: HandoffSnapshot
+    context: LLMContext, snapshot: HandoffSnapshot, unanswered: list[str] | None = None
 ) -> HandoffMessage:
     """Include speech during preparation inside the single historical message."""
     tail = _transcript_turns(
         deepcopy(context.messages[snapshot.boundary :]), during_transfer=True
     )
-    return HandoffMessage("\n\n".join([snapshot.transcript, *tail]))
+    closed = "No answer had come to this request, and this call no longer waits for one"
+    requests = [f"{closed}: {r}" for r in unanswered or []]
+    return HandoffMessage("\n\n".join([snapshot.transcript, *tail, *requests]))

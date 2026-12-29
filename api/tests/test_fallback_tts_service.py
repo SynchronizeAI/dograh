@@ -8,9 +8,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
-from pipecat.adapters.tts.services.elevenlabs_adapter import (
-    ElevenLabsAudioTagExpressionAdapter,
-)
 from pipecat.clocks.system_clock import SystemClock
 from pipecat.frames.frames import (
     EndFrame,
@@ -220,7 +217,6 @@ def make_harness(
     primary=None,
     backup=None,
     tts=None,
-    expressive=False,
 ):
     if primary is None:
         primary = RecordingPrimary(name="PrimaryTTS")
@@ -245,7 +241,6 @@ def make_harness(
         pipeline_worker=SimpleNamespace(app_resources={}, worker_runner=None),
         enable_metrics=True,
         enable_usage_metrics=True,
-        enable_expressive_conversation=expressive,
     )
 
     async def setup():
@@ -1259,8 +1254,6 @@ async def test_active_backup_pauses_campaign_when_switch_runs_outside_the_run(
 class WordsOnlyPrimary(RecordingPrimary):
     """Like a real provider: text with nothing to say aloud gets no audio."""
 
-    expression_adapter_class = ElevenLabsAudioTagExpressionAdapter
-
     def __init__(self, *, mute=False, **kwargs):
         super().__init__(pause_frame_processing=False, **kwargs)
         self.mute = mute
@@ -1289,7 +1282,7 @@ async def build_call_harness(monkeypatch, primary):
     config.tts = SimpleNamespace(language="ko")
     config.tts_fallback = SimpleNamespace(rules=[SimpleNamespace(target=config.tts)])
     tts = service_factory.create_tts_service(config, MagicMock())
-    harness = make_harness(primary=primary, backup=backup, tts=tts, expressive=True)
+    harness = make_harness(primary=primary, backup=backup, tts=tts)
     await harness.setup()
     await start(harness)
     return harness
@@ -1344,15 +1337,4 @@ async def test_provider_error_still_switches(monkeypatch):
         lambda: harness.backup.received_texts, what="the backup to speak the reply"
     )
     assert harness.tts.fallback_metrics["switched"] == 1
-    await harness.pipeline.cleanup()
-
-
-@pytest.mark.asyncio
-async def test_expression_tag_with_words_reaches_the_voice(monkeypatch):
-    primary = WordsOnlyPrimary(name="PrimaryTTS")
-    harness = await build_call_harness(monkeypatch, primary)
-    await llm_reply(harness, "[[laugh]] 네, 좋아요.")
-    await eventually(lambda: primary.received_texts, what="the request")
-    assert "[laughs]" in primary.received_texts[0]
-    assert "네, 좋아요." in primary.received_texts[0]
     await harness.pipeline.cleanup()

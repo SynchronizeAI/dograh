@@ -6,6 +6,9 @@ on:
   push:
     branches:
       - 'sync/**'
+  pull_request:
+    branches: ['sync/**']
+    paths: ['api/**', 'pipecat', 'pipecat/**', 'scripts/**', '.github/workflows/synchronize-ghcr-api.yml']
   workflow_dispatch:
     inputs:
       ref:
@@ -126,6 +129,7 @@ jobs:
         run: pytest tests/ -v
 
   build:
+    if: github.event_name != 'pull_request'
     needs: [resolve, test]
     runs-on: ubuntu-24.04
     permissions:

@@ -8,7 +8,9 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
-from pipecat.frames.frames import FunctionCallResultProperties
+from pipecat.frames.frames import FunctionCallResultProperties, LLMContextFrame
+from pipecat.processors.aggregators import async_tool_messages
+from pipecat.processors.aggregators.llm_context import LLMSpecificMessage
 from pipecat.services.llm_service import FunctionCallHandler, FunctionCallParams
 
 from api.schemas.tool import ToolMessages
@@ -36,6 +38,57 @@ class ToolExecution:
     result_callback: Any = None
     # What a background call says ahead of its answer, not yet given to the model.
     waiting: list[Any] = field(default_factory=list)
+
+
+class HeardReplies:
+    """Mark the tool results the caller has heard a reply to.
+
+    A speech playback observer: a generation replies to the results it could
+    read when it was asked for, and is heard when its own words start playing.
+    """
+
+    def __init__(self, engine: "PipecatEngine"):
+        self._engine = engine
+        self._asked: dict[Any, list[dict]] = {}  # by LLM, until its response starts
+        self._replies: dict[str, list[dict]] = {}  # by speech id
+
+    def before_process(self, llm: Any, frame: Any) -> None:
+        if not isinstance(frame, LLMContextFrame):
+            return
+        records = {
+            r["tool_call_id"]: r
+            for r in self._engine._gathered_context.get("tool_results", [])
+        }
+        read = self._asked[llm] = []
+        # What is said once the call is closing is a goodbye, not a reply.
+        if not records or self._engine._closing_pending:
+            return
+        for message in frame.context.get_messages():
+            if isinstance(message, LLMSpecificMessage) or message.get("content") == "IN_PROGRESS":
+                continue
+            payload = async_tool_messages.parse_message(message)
+            if payload and payload.status != "finished":
+                continue
+            call_id = payload.tool_call_id if payload else message.get("tool_call_id")
+            if call_id in records:
+                read.append(records[call_id])
+
+    def on_response_started(self, source: Any, speech_id: str) -> None:
+        self._replies[speech_id] = self._asked.pop(source, [])
+
+    def on_output(self, speech_id: str) -> None:
+        # Only a response that had words of its own is pending, and only its
+        # synthesized audio counts as played seconds.
+        speech = self._engine.speech_playback.pending.get(speech_id)
+        if speech and speech.played_seconds:
+            for record in self._replies.pop(speech_id, ()):
+                record["caller_heard_reply"] = True
+
+    def on_playback_expected(self, speech_id: str) -> None: ...
+    def on_speech_finished(self, speech_id: str, outcome: Any) -> None: ...
+    def on_response_expected(self, source: Any) -> None: ...
+    def on_playback_finished(self, speech_id: str) -> None: ...
+    def on_playback_cancelled(self, outcome: Any) -> None: ...
 
 
 class ToolExecutionOwner:
@@ -230,7 +283,7 @@ class ToolExecutionOwner:
                 "arguments": dict(params.arguments),
                 "status": status,
                 "result": execution.result,
-                "reply_followed": False,
+                "caller_heard_reply": False,
             }
             self._engine.record_tool_result(record)
             logger.info(

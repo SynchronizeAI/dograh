@@ -27,8 +27,8 @@ from pipecat.frames.frames import (
     SpeechBoundaryFrame,
 )
 from pipecat.pipeline.worker import PipelineWorker
-from pipecat.processors.aggregators import async_tool_messages
-from pipecat.processors.aggregators.llm_context import LLMContext, LLMSpecificMessage
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.frame_processor import FrameProcessor
 from pipecat.services.llm_service import FunctionCallParams
 from pipecat.services.settings import LLMSettings
 from pipecat.utils.enums import EndTaskReason
@@ -105,6 +105,7 @@ from api.services.workflow.pipecat_engine_context_summarizer import (
 from api.services.workflow.pipecat_engine_custom_tools import (
     CustomToolManager,
 )
+from api.services.workflow.tool_execution import HeardReplies
 from api.services.workflow.pipecat_engine_variable_extractor import (
     ENGINE_OWNED_CONTEXT_KEYS,
     VariableExtractionManager,
@@ -266,6 +267,8 @@ class PipecatEngine:
             max_duration_end_task_callback=self.create_max_duration_callback(),
         )
         self.speech_playback.add_observer(self.call_monitor)
+        self._heard_replies = HeardReplies(self)
+        self.speech_playback.add_observer(self._heard_replies)
         self.greeting = GreetingController(
             self.speech_playback,
             lambda: self.context,
@@ -2598,6 +2601,10 @@ class PipecatEngine:
 
     def _bind_call_monitor(self, runtime: AgentRuntime) -> None:
         self.speech_playback.observe_responses(runtime.llm)
+        if isinstance(runtime.llm, FrameProcessor):
+            runtime.llm.add_event_handler(
+                "on_before_process_frame", self._heard_replies.before_process
+            )
         self.call_monitor.bind_source(
             runtime.llm, enabled=lambda: self.agent_can_generate(runtime)
         )
@@ -2782,21 +2789,6 @@ class PipecatEngine:
     def record_tool_result(self, result: dict) -> None:
         """Keep tool outcomes even when no live pipeline can consume their frames."""
         self._gathered_context.setdefault("tool_results", []).append(result)
-
-    def mark_answered_tool_results(self) -> None:
-        """A generation is starting: it replies to the results it can now read."""
-        if self._closing_pending:
-            return
-        records = {r["tool_call_id"]: r for r in self._gathered_context.get("tool_results", [])}
-        for message in self.context.get_messages() if records else ():
-            if isinstance(message, LLMSpecificMessage) or "IN_PROGRESS" == message.get("content"):
-                continue
-            payload = async_tool_messages.parse_message(message)
-            if payload and payload.status != "finished":
-                continue
-            call_id = payload.tool_call_id if payload else message.get("tool_call_id")
-            if call_id in records:
-                records[call_id]["reply_followed"] = True
 
     async def finish_tool_calls(self) -> None:
         agents = [self.active_agent, self.pending_agent, *self._retired_agents]

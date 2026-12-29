@@ -33,6 +33,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
 )
 from pipecat.processors.frame_processor import FrameProcessor
 from pipecat.services.llm_service import FunctionCallFromLLM
+from pipecat.tests.mock_llm_service import MockLLMService
 from pipecat.tests.mock_transport import MockOutputTransport
 from pipecat.tests.mock_tts_service import MockTTSService
 from pipecat.transports.base_transport import TransportParams
@@ -43,6 +44,7 @@ from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pydantic import TypeAdapter
 
 from api.schemas.tool import ToolMessages
+from api.services.pipecat.fallback_llm import FallbackLLMProcessor
 from api.services.pipecat.speech_playback import PlaybackOutcome
 from api.services.pipecat.worker_runner import run_pipeline_worker
 from api.services.workflow.pipecat_engine import PipecatEngine
@@ -750,3 +752,164 @@ async def test_tool_answer_runs_while_its_waiting_line_plays(playback, source):
         while first(answer) is None:
             await asyncio.sleep(0.01)
     assert first(line_end) < first(answer)
+
+
+def _answered(engine, context, call_id="ask-1"):
+    """One finished tool call: its record, and its result in the model's context."""
+    engine.record_tool_result({"tool_call_id": call_id, "caller_heard_reply": False})
+    context.add_message({"role": "tool", "tool_call_id": call_id, "content": '"yes"'})
+
+
+def _heard(engine):
+    return [r["caller_heard_reply"] for r in engine._gathered_context["tool_results"]]
+
+
+class ReplyHarness:
+    """A model, a voice and an output in one real pipeline."""
+
+    def __init__(self, llm):
+        self.llm = llm
+        self.context = LLMContext()
+        self.engine = PipecatEngine(
+            llm=llm, workflow=None, context=self.context, call_context_vars={}
+        )
+        self.tts = ControlledTTS()
+        self.output = ControlledOutput()
+        self.worker = PipelineWorker(
+            Pipeline([llm, self.tts, self.output]), enable_rtvi=False
+        )
+        self.engine.call_worker = self.worker
+        self.engine.active_agent.worker = SimpleNamespace(queue_frame=llm.queue_frame)
+        self.engine.set_transport_output(self.output)
+
+    async def generate(self):
+        await self.worker.queue_frame(LLMContextFrame(self.context))
+
+    async def settle(self):
+        await asyncio.sleep(0.4)
+
+
+@pytest.fixture
+async def reply(request):
+    # A workflow with an LLM fallback starts its response only at first output.
+    fallback = getattr(request, "param", False)
+    model = MockLLMService(
+        mock_chunks=MockLLMService.create_text_chunks("They are open."),
+        chunk_delay=0,
+        enable_direct_mode=fallback,
+    )
+    harness = ReplyHarness(
+        FallbackLLMProcessor(model, routes=[]) if fallback else model
+    )
+    harness.model = model
+    ready = asyncio.Event()
+
+    @harness.worker.event_handler("on_pipeline_started")
+    async def started(*_):
+        ready.set()
+
+    runner = asyncio.create_task(run_pipeline_worker(harness.worker))
+    try:
+        await asyncio.wait_for(ready.wait(), 3)
+        yield harness
+    finally:
+        harness.output.release.set()
+        for gate in harness.tts.gates.values():
+            gate.set()
+        if not runner.done():
+            await harness.worker.queue_frame(EndFrame())
+        await asyncio.wait_for(runner, 3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", [False, True], indirect=True)
+async def test_a_reply_that_plays_marks_every_result_it_read(reply):
+    _answered(reply.engine, reply.context, "ask-1")
+    _answered(reply.engine, reply.context, "ask-2")
+
+    await reply.generate()
+    await reply.settle()
+
+    assert _heard(reply.engine) == [True, True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", [InterruptionFrame, CancelFrame])
+async def test_a_reply_stopped_before_its_sound_is_not_heard(reply, stop):
+    _answered(reply.engine, reply.context)
+    reply.tts.gates["They are open."] = asyncio.Event()
+
+    await reply.generate()
+    await asyncio.wait_for(reply.tts.requested.get(), 1)
+    await reply.worker.queue_frame(stop())
+    await reply.settle()
+
+    assert _heard(reply.engine) == [False]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_model_request_is_not_a_reply(reply):
+    _answered(reply.engine, reply.context)
+
+    async def fail(context):
+        raise RuntimeError("model unavailable")
+
+    reply.model.get_chat_completions = fail
+
+    await reply.generate()
+    await reply.settle()
+
+    assert _heard(reply.engine) == [False]
+
+
+@pytest.mark.asyncio
+async def test_a_transition_line_is_not_the_models_reply(reply):
+    _answered(reply.engine, reply.context)
+    reply.model.set_mock_chunks(
+        MockLLMService.create_function_call_chunks("end_call", {}, "end-1")
+    )
+    said = asyncio.Event()
+
+    async def end_call(params):
+        speech = await reply.engine.queue_speech("Goodbye then.", mute_user=True)
+        await speech.wait()
+        said.set()
+
+    reply.llm.register_function("end_call", end_call)
+
+    await reply.generate()
+    await asyncio.wait_for(said.wait(), 2)
+    await reply.settle()
+
+    assert reply.tts.requested.get_nowait() == "Goodbye then."
+    assert _heard(reply.engine) == [False]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", [False, True], indirect=True)
+async def test_a_result_that_lands_after_the_request_is_not_marked(reply):
+    original = reply.model.get_chat_completions
+
+    async def land_then_complete(context):  # after the response's start frame
+        _answered(reply.engine, context, "late-1")
+        return await original(context)
+
+    reply.model.get_chat_completions = land_then_complete
+    _answered(reply.engine, reply.context, "ask-1")
+
+    await reply.generate()
+    await reply.settle()
+
+    assert _heard(reply.engine) == [True, False]
+
+
+@pytest.mark.asyncio
+async def test_what_is_said_while_closing_is_not_a_reply(reply):
+    _answered(reply.engine, reply.context)
+    reply.engine._closing_pending = True
+
+    await reply.generate()
+    await reply.settle()
+
+    assert reply.tts.requested.get_nowait() == "They are open."
+    assert _heard(reply.engine) == [False]

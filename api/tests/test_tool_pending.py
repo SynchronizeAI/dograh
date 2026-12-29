@@ -2,7 +2,7 @@
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -245,3 +245,48 @@ async def test_an_open_question_does_not_hold_back_another_tools_answer(ask, ser
 
     assert await _aggregate(ask) == 1
     await ask.engine.active_agent.cancel_tools()
+
+
+def _watch_call(ask):
+    """A live call: its monitor sees the tool frames, on short time limits."""
+    monitor = ask.engine.call_monitor
+    ask.engine._bind_call_monitor(ask.engine.active_agent)
+    monitor._conversation_enabled = lambda: True
+    monitor._sources[ask.llm] = lambda: True
+    monitor.user_aggregator = SimpleNamespace(
+        user_turn_controller=SimpleNamespace(has_active_user_turn=False)
+    )
+    monitor.response_timeout = monitor.tool_timeout = 0.05
+    monitor.user_idle_timeout = 0.05
+    monitor._on_response_timeout = Mock()
+    monitor._on_user_idle = AsyncMock()
+    monitor.activate()
+    record = ask.llm.broadcast_frame
+
+    async def broadcast(frame_cls, **kwargs):
+        await record(frame_cls, **kwargs)
+        monitor._watch_tool(ask.llm, ask.frames[-1])
+
+    ask.llm.broadcast_frame = broadcast
+    return monitor
+
+
+@pytest.mark.asyncio
+async def test_an_open_question_is_neither_a_stalled_agent_nor_an_idle_caller(
+    ask, server
+):
+    monitor = _watch_call(ask)
+    server.responses.put_nowait(PENDING)
+
+    await ask.llm.run_function_calls([call(ask.engine, "ask")])
+    await _until(lambda: len(server.requests) == 2)
+    monitor.resume()  # as after the lead-in has played
+    await asyncio.sleep(0.2)
+
+    monitor._on_response_timeout.assert_not_called()
+    monitor._on_user_idle.assert_not_awaited()
+
+    server.responses.put_nowait(ANSWER)
+    await _until(lambda: _results(ask))
+    monitor.resume()
+    await _until(lambda: monitor._on_user_idle.await_count)

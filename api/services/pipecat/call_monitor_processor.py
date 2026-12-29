@@ -97,6 +97,7 @@ class CallMonitorProcessor(FrameProcessor):
         self._bot_speaking = False
         self.user_aggregator = None
         self._playbacks: set[str] = set()
+        self._open_tools: set[str] = set()
         self._active = False
         self._suspended = False
         self._closed = False
@@ -215,6 +216,7 @@ class CallMonitorProcessor(FrameProcessor):
             and not self._bot_speaking
             and not self._response_watch
             and not self._playbacks
+            and not self._open_tools
             and self.user_aggregator is not None
             and self.user_idle_timeout > 0
         )
@@ -319,6 +321,32 @@ class CallMonitorProcessor(FrameProcessor):
     @property
     def pending_response(self) -> bool:
         return self._response_watch is not None
+
+    def tool_waiting(self, tool_call_id: str) -> None:
+        """A tool that waits for someone outside the call, for as long as that takes.
+
+        It is neither the agent stalling nor the caller having gone quiet.
+        """
+        self._open_tools.add(tool_call_id)
+        if self._deadline_kind == "idle":
+            self._cancel_deadline()
+        watch = self._response_watch
+        if not watch or tool_call_id not in watch.tools:
+            return
+        watch.tools.remove(tool_call_id)
+        if watch.tools:
+            return
+        watch.tool_deadline = None
+        watch.awaiting_tool_response = False
+        if self._playbacks:
+            self._renew_deadline(watch)
+            self._complete_response(watch)
+        elif not watch.awaiting_generation:
+            self.cancel()
+            self._waiting_for_user = True
+
+    def tool_closed(self, tool_call_id: str) -> None:
+        self._open_tools.discard(tool_call_id)
 
     def bind_source(self, source, *, enabled: Callable[[], bool]) -> None:
         """Observe tool execution, using the engine's visit gate."""

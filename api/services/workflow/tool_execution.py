@@ -149,6 +149,7 @@ class ToolExecutionOwner:
             execution.pending = True
             # An open question does not keep later tools from their waiting lines.
             self._pending.discard(params.tool_call_id)
+            self._engine.call_monitor.tool_waiting(params.tool_call_id)
             if self._finishing or not self._engine.agent_can_act(self._agent):
                 raise asyncio.CancelledError  # before another request is sent
 
@@ -197,6 +198,8 @@ class ToolExecutionOwner:
             if execution.messages:
                 execution.messages.stop()
             self._pending.discard(params.tool_call_id)
+            if execution.pending:
+                self._engine.call_monitor.tool_closed(params.tool_call_id)
             status = "failed" if execution.properties and execution.properties.is_error else "completed"
             record = {
                 "visit_id": self._agent.visit_id,

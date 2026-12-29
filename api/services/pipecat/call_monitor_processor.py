@@ -15,6 +15,7 @@ from pipecat.frames.frames import (
     BotStoppedSpeakingFrame,
     Frame,
     FunctionCallCancelFrame,
+    FunctionCallInProgressFrame,
     FunctionCallResultFrame,
     FunctionCallsStartedFrame,
     HeartbeatFrame,
@@ -97,7 +98,7 @@ class CallMonitorProcessor(FrameProcessor):
         self._bot_speaking = False
         self.user_aggregator = None
         self._playbacks: set[str] = set()
-        self._open_tools: set[str] = set()
+        self._background_tools: dict[str, FrameProcessor] = {}
         self._active = False
         self._suspended = False
         self._closed = False
@@ -216,7 +217,7 @@ class CallMonitorProcessor(FrameProcessor):
             and not self._bot_speaking
             and not self._response_watch
             and not self._playbacks
-            and not self._open_tools
+            and not any(map(self._source_enabled, self._background_tools.values()))
             and self.user_aggregator is not None
             and self.user_idle_timeout > 0
         )
@@ -322,32 +323,6 @@ class CallMonitorProcessor(FrameProcessor):
     def pending_response(self) -> bool:
         return self._response_watch is not None
 
-    def tool_waiting(self, tool_call_id: str) -> None:
-        """A tool that waits for someone outside the call, for as long as that takes.
-
-        It is neither the agent stalling nor the caller having gone quiet.
-        """
-        self._open_tools.add(tool_call_id)
-        if self._deadline_kind == "idle":
-            self._cancel_deadline()
-        watch = self._response_watch
-        if not watch or tool_call_id not in watch.tools:
-            return
-        watch.tools.remove(tool_call_id)
-        if watch.tools:
-            return
-        watch.tool_deadline = None
-        watch.awaiting_tool_response = False
-        if self._playbacks:
-            self._renew_deadline(watch)
-            self._complete_response(watch)
-        elif not watch.awaiting_generation:
-            self.cancel()
-            self._waiting_for_user = True
-
-    def tool_closed(self, tool_call_id: str) -> None:
-        self._open_tools.discard(tool_call_id)
-
     def bind_source(self, source, *, enabled: Callable[[], bool]) -> None:
         """Observe tool execution, using the engine's visit gate."""
         if self._closed or not isinstance(source, FrameProcessor):
@@ -438,7 +413,58 @@ class CallMonitorProcessor(FrameProcessor):
         watch.expired = True
         self._on_response_timeout(watch.source)
 
+    def _run_in_background(
+        self, source: FrameProcessor, frame: FunctionCallInProgressFrame
+    ) -> None:
+        """A background tool is not a reply the agent owes.
+
+        It leaves the response's tool budget. While it is open the caller is
+        still waiting for it, so they are not asked whether they are there.
+        """
+        self._background_tools[frame.tool_call_id] = source
+        if self._deadline_kind == "idle":
+            self._cancel_deadline()
+        watch = self._response_watch
+        if not watch or frame.tool_call_id not in watch.tools:
+            return
+        watch.tools.remove(frame.tool_call_id)
+        if watch.tools:
+            return
+        watch.tool_deadline = None
+        watch.awaiting_tool_response = False
+        if self._playbacks:
+            self._renew_deadline(watch)
+            self._complete_response(watch)
+        elif not watch.awaiting_generation:
+            self.cancel()
+            self._waiting_for_user = True
+
+    def _background_result(
+        self, source: FrameProcessor, frame: FunctionCallResultFrame
+    ) -> None:
+        """The reply to a background tool's answer is owed like any other."""
+        run_llm = frame.run_llm
+        if frame.properties and frame.properties.run_llm is not None:
+            run_llm = frame.properties.run_llm
+        if frame.result and run_llm is not False and self._source_enabled(source):
+            watch = self._start_response(source, confirmed=not self._user_turn_active)
+            watch.awaiting_generation = True
+
     def _watch_tool(self, source: FrameProcessor, frame: Frame) -> None:
+        if isinstance(frame, FunctionCallInProgressFrame):
+            if not frame.cancel_on_interruption:
+                self._run_in_background(source, frame)
+            return
+        if (
+            isinstance(frame, (FunctionCallResultFrame, FunctionCallCancelFrame))
+            and frame.tool_call_id in self._background_tools
+        ):
+            if isinstance(frame, FunctionCallCancelFrame):
+                del self._background_tools[frame.tool_call_id]
+            elif not frame.properties or frame.properties.is_final:
+                del self._background_tools[frame.tool_call_id]
+                self._background_result(source, frame)
+            return
         if not self._source_enabled(source):
             return
         if isinstance(frame, FunctionCallsStartedFrame):

@@ -15,7 +15,10 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
 )
 from pipecat.tests.utils import SleepFrame, run_test
+from pydantic import TypeAdapter
 
+from api.schemas.tool import ToolMessages
+from api.services.pipecat.speech_playback import PlaybackOutcome
 from api.services.workflow.pipecat_engine_custom_tools import CustomToolManager
 from api.services.workflow.tools import custom_tool
 from api.tests.test_tool_calls_after_hangup import call, running_engine  # noqa: F401
@@ -271,22 +274,122 @@ def _watch_call(ask):
     return monitor
 
 
-@pytest.mark.asyncio
-async def test_an_open_question_is_neither_a_stalled_agent_nor_an_idle_caller(
-    ask, server
-):
-    monitor = _watch_call(ask)
-    server.responses.put_nowait(PENDING)
+def _talk(monitor, llm, speech_id):
+    """The caller says something and the agent's reply is heard to the end."""
+    monitor._user_started()
+    monitor._user_stopped()
+    monitor.on_response_started(llm, speech_id)
+    monitor.on_playback_expected(speech_id)
+    monitor.on_output(speech_id)
+    monitor.on_playback_finished(speech_id)
+    monitor.on_speech_finished(speech_id, PlaybackOutcome.PLAYED)
 
-    await ask.llm.run_function_calls([call(ask.engine, "ask")])
-    await _until(lambda: len(server.requests) == 2)
-    monitor.resume()  # as after the lead-in has played
+
+def _lines(event, **extra):
+    return TypeAdapter(ToolMessages).validate_python(
+        [{"event": event, "type": "text", "text": "One moment.", **extra}]
+    )
+
+
+def _register_slow(ask, background, messages=None):
+    """A tool that answers when told to, run in the background or not."""
+    answer = asyncio.Event()
+
+    async def slow(params):
+        await answer.wait()
+        await params.result_callback({"answer": "Friday works"})
+
+    ask.llm.register_function(
+        "slow",
+        ask.engine.active_agent.bind_tool(
+            ask.engine,
+            slow,
+            timeout_secs=30,
+            cancel_on_finish=background,
+            messages=messages,
+        ),
+        cancel_on_interruption=not background,
+        timeout_secs=30,
+    )
+    return answer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("background", [True, False])
+async def test_only_a_foreground_tool_counts_towards_the_tool_budget(ask, background):
+    monitor = _watch_call(ask)
+    monitor.tool_timeout = 0.1
+    monitor.response_timeout = 5
+    answer = _register_slow(ask, background)
+
+    await ask.llm.run_function_calls([call(ask.engine, "slow")])
+    await _until(lambda: len(ask.frames) >= 2)
+    if background:
+        _talk(monitor, ask.llm, "reply-1")
+        _talk(monitor, ask.llm, "reply-2")
+    await asyncio.sleep(0.3)
+
+    assert monitor._on_response_timeout.called is not background
+    answer.set()
+
+
+@pytest.mark.asyncio
+async def test_a_silent_caller_is_left_alone_while_a_background_tool_is_open(ask):
+    monitor = _watch_call(ask)
+    answer = _register_slow(ask, True)
+
+    await ask.llm.run_function_calls([call(ask.engine, "slow")])
+    await _until(lambda: len(ask.frames) >= 2)
+    _talk(monitor, ask.llm, "one moment")
     await asyncio.sleep(0.2)
 
-    monitor._on_response_timeout.assert_not_called()
     monitor._on_user_idle.assert_not_awaited()
+    monitor._on_response_timeout.assert_not_called()
 
-    server.responses.put_nowait(ANSWER)
+    answer.set()
     await _until(lambda: _results(ask))
-    monitor.resume()
+    monitor.on_response_started(ask.llm, "the answer")
+    monitor.on_playback_expected("the answer")
+    monitor.on_output("the answer")
+    monitor.on_playback_finished("the answer")
+    monitor.on_speech_finished("the answer", PlaybackOutcome.PLAYED)
     await _until(lambda: monitor._on_user_idle.await_count)
+
+
+@pytest.mark.asyncio
+async def test_the_reply_to_a_background_answer_is_owed(ask):
+    monitor = _watch_call(ask)
+    answer = _register_slow(ask, True)
+
+    await ask.llm.run_function_calls([call(ask.engine, "slow")])
+    await _until(lambda: len(ask.frames) >= 2)
+    _talk(monitor, ask.llm, "one moment")
+    await asyncio.sleep(0.2)
+    monitor._on_response_timeout.assert_not_called()
+    answer.set()
+
+    await _until(lambda: monitor._on_response_timeout.called)
+
+
+@pytest.mark.asyncio
+async def test_an_open_background_tool_leaves_later_tools_their_waiting_lines(ask):
+    ask.engine.queue_speech = AsyncMock()
+    answer = _register_slow(ask, True, _lines("delayed", after_ms=60000))
+
+    async def look_up(params):
+        await params.result_callback({"price": 40})
+
+    ask.llm.register_function(
+        "look_up",
+        ask.engine.active_agent.bind_tool(
+            ask.engine,
+            look_up,
+            messages=_lines("start"),
+        ),
+    )
+
+    await ask.llm.run_function_calls([call(ask.engine, "slow", "slow-1")])
+    await ask.llm.run_function_calls([call(ask.engine, "look_up", "look-1")])
+
+    await _until(lambda: ask.engine.queue_speech.await_count == 1)
+    answer.set()

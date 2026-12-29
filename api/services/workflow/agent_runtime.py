@@ -346,6 +346,8 @@ class AgentRuntime:
             )
             execution.cancel_on_finish = cancel
             accepted.add(item.tool_call_id)
+        if self._tool_execution_owner is not None:
+            self._tool_execution_owner.release_background()
 
         if accepted:
             for tool_call_id in transitions:

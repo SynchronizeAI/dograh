@@ -291,7 +291,7 @@ def _lines(event, **extra):
     )
 
 
-def _register_slow(ask, background, messages=None):
+def _register_slow(ask, background, messages=None, timeout=30):
     """A tool that answers when told to, run in the background or not."""
     answer = asyncio.Event()
 
@@ -304,12 +304,12 @@ def _register_slow(ask, background, messages=None):
         ask.engine.active_agent.bind_tool(
             ask.engine,
             slow,
-            timeout_secs=30,
+            timeout_secs=timeout,
             cancel_on_finish=background,
             messages=messages,
         ),
         cancel_on_interruption=not background,
-        timeout_secs=30,
+        timeout_secs=timeout,
     )
     return answer
 
@@ -369,6 +369,24 @@ async def test_the_reply_to_a_background_answer_is_owed(ask):
     answer.set()
 
     await _until(lambda: monitor._on_response_timeout.called)
+
+
+@pytest.mark.asyncio
+async def test_the_reply_to_a_background_tool_out_of_time_is_owed(ask):
+    monitor = _watch_call(ask)
+    answer = _register_slow(ask, True)
+
+    await ask.llm.run_function_calls([call(ask.engine, "slow")])
+    await _until(lambda: len(ask.frames) >= 2)
+    _talk(monitor, ask.llm, "one moment")
+
+    # The model service ends a call that ran out of time and runs the model.
+    await ask.llm._cancel_function_call_tasks(
+        lambda item: True, reason="timeout", run_llm=True
+    )
+
+    await _until(lambda: monitor._on_response_timeout.called)
+    answer.set()
 
 
 @pytest.mark.asyncio

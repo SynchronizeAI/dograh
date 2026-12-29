@@ -439,14 +439,20 @@ class CallMonitorProcessor(FrameProcessor):
             self.cancel()
             self._waiting_for_user = True
 
-    def _background_result(
-        self, source: FrameProcessor, frame: FunctionCallResultFrame
+    def _background_settled(
+        self,
+        source: FrameProcessor,
+        frame: FunctionCallResultFrame | FunctionCallCancelFrame,
     ) -> None:
-        """The reply to a background tool's answer is owed like any other."""
-        run_llm = frame.run_llm
-        if frame.properties and frame.properties.run_llm is not None:
-            run_llm = frame.properties.run_llm
-        if frame.result and run_llm is not False and self._source_enabled(source):
+        """The reply to a background tool's end is owed like any other."""
+        if isinstance(frame, FunctionCallCancelFrame):
+            owed = frame.run_llm  # a tool that ran out of time is still answered
+        else:
+            run_llm = frame.run_llm
+            if frame.properties and frame.properties.run_llm is not None:
+                run_llm = frame.properties.run_llm
+            owed = bool(frame.result) and run_llm is not False
+        if owed and self._source_enabled(source):
             watch = self._start_response(source, confirmed=not self._user_turn_active)
             watch.awaiting_generation = True
 
@@ -459,11 +465,13 @@ class CallMonitorProcessor(FrameProcessor):
             isinstance(frame, (FunctionCallResultFrame, FunctionCallCancelFrame))
             and frame.tool_call_id in self._background_tools
         ):
-            if isinstance(frame, FunctionCallCancelFrame):
+            if (
+                isinstance(frame, FunctionCallCancelFrame)
+                or not frame.properties
+                or frame.properties.is_final
+            ):
                 del self._background_tools[frame.tool_call_id]
-            elif not frame.properties or frame.properties.is_final:
-                del self._background_tools[frame.tool_call_id]
-                self._background_result(source, frame)
+                self._background_settled(source, frame)
             return
         if not self._source_enabled(source):
             return

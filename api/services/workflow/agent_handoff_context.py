@@ -119,5 +119,6 @@ def complete_handoff_message(
     tail = _transcript_turns(
         deepcopy(context.messages[snapshot.boundary :]), during_transfer=True
     )
-    open_requests = [f"Request still open, no answer received: {r}" for r in unanswered or []]
-    return HandoffMessage("\n\n".join([snapshot.transcript, *tail, *open_requests]))
+    closed = "No answer had come to this request, and this call no longer waits for one"
+    requests = [f"{closed}: {r}" for r in unanswered or []]
+    return HandoffMessage("\n\n".join([snapshot.transcript, *tail, *requests]))

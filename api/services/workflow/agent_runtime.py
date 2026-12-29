@@ -256,7 +256,7 @@ class AgentRuntime:
                     )
                     execution.cancel_on_finish = cancel_on_finish
                 if execution is not None:
-                    self._tool_execution_owner.set_result_callback(
+                    await self._tool_execution_owner.set_result_callback(
                         execution, params.result_callback
                     )
                     await asyncio.shield(execution.task)

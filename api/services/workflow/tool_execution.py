@@ -34,6 +34,8 @@ class ToolExecution:
     delivered: bool = False
     messages: ToolMessageSession | None = None
     result_callback: Any = None
+    waiting: Any = None  # What a background call says ahead of its answer.
+    told: bool = False
 
 
 class ToolExecutionOwner:
@@ -67,8 +69,26 @@ class ToolExecutionOwner:
     def get(self, tool_call_id: str) -> ToolExecution | None:
         return self._executions.get(tool_call_id)
 
-    def set_result_callback(self, execution: ToolExecution, callback: Any) -> None:
+    async def set_result_callback(self, execution: ToolExecution, callback: Any) -> None:
         execution.result_callback = callback
+        await self._tell_waiting(execution)
+
+    async def _tell_waiting(self, execution: ToolExecution) -> None:
+        if (
+            execution.told
+            or execution.waiting is None
+            or execution.result_callback is None
+            or not self._engine.agent_can_act(self._agent)
+        ):
+            return
+        execution.told = True
+        await execution.result_callback(
+            execution.waiting,
+            properties=FunctionCallResultProperties(
+                is_final=False,
+                run_llm=not getattr(self._engine, "_closing_pending", False),
+            ),
+        )
 
     async def deliver(self, execution: ToolExecution) -> None:
         if (
@@ -147,10 +167,15 @@ class ToolExecutionOwner:
             f"{self._engine._workflow_run_id}:{params.tool_call_id}"
         )
 
-        def pending() -> None:
+        async def pending(data: Any) -> None:
             execution.pending = True
             if self._finishing or not self._engine.agent_can_act(self._agent):
                 raise asyncio.CancelledError  # before another request is sent
+            # What a background call says while it waits reaches the model once,
+            # ahead of its answer.
+            if execution.cancel_on_finish and execution.waiting is None and data:
+                execution.waiting = data
+                await self._tell_waiting(execution)
 
         owned_params._tool_pending = pending
 

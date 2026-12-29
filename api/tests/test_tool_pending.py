@@ -6,6 +6,8 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
+from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.frames.frames import (
     FunctionCallResultFrame,
     LLMContextFrame,
@@ -279,28 +281,88 @@ async def test_words_that_arrive_while_the_caller_speaks_wait_for_them(ask, serv
     await ask.engine.active_agent.cancel_tools()
 
 
-@pytest.mark.asyncio
-async def test_words_follow_a_batch_that_ends_the_call(ask, server):
-    async def leave(params):
-        await params.result_callback({"left": True})
+async def _end_edge(ask):
+    """The workflow's own edge to its end node, with the node change stubbed."""
+    engine = ask.engine
+    agent = engine.active_agent
+    agent.current_node = agent.workflow.nodes["start"]
+    engine.set_node = AsyncMock(return_value=True)
+    engine._perform_variable_extraction_if_needed = AsyncMock()
+    engine.end_call_with_reason = AsyncMock()
+    await engine._register_transition_function_with_llm(
+        "end_call", "end", source_node=agent.current_node
+    )
 
-    ask.llm.register_function(
-        "leave", ask.engine.active_agent.bind_tool(ask.engine, leave)
-    )
-    agent = ask.engine.active_agent
-    agent.current_node = SimpleNamespace(
-        out_edges=[SimpleNamespace(get_function_name=lambda: "leave", target="end")]
-    )
-    agent.workflow = SimpleNamespace(nodes={"end": SimpleNamespace(is_end=True)})
+
+def _ends(ask):
+    return [f for f in _results(ask) if f.function_name == "end_call"]
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_ends_says_nothing_of_an_open_request(ask, server):
+    await _end_edge(ask)
     server.responses.put_nowait(_waiting({"message": "Sent."}))
 
     await ask.llm.run_function_calls(
-        [call(ask.engine, "ask", "ask-1"), call(ask.engine, "leave", "leave-1")]
+        [call(ask.engine, "ask", "ask-1"), call(ask.engine, "end_call", "end-1")]
     )
-    await _until(lambda: len(_results(ask)) == 2)
+    await _until(lambda: _ends(ask) and len(_results(ask)) == 2)
+    for response in (_waiting({"message": "Read."}), ANSWER):
+        server.responses.put_nowait(response)
+    await _until(lambda: server.responses.empty())
 
     assert await _aggregate(ask) == 0
-    await agent.cancel_tools()
+    await ask.engine.active_agent.cancel_tools()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", ["failed_sibling", "invalid_arguments"])
+async def test_a_refused_end_lets_an_open_request_be_heard(ask, server, refusal):
+    await _end_edge(ask)
+    save = asyncio.Event()
+
+    async def save_booking(params):
+        await save.wait()
+        await params.result_callback({"status": "error"})
+
+    ask.llm.register_function(
+        "save_booking", ask.engine.active_agent.bind_tool(ask.engine, save_booking)
+    )
+    batch = [call(ask.engine, "ask", "ask-1"), call(ask.engine, "end_call", "end-1")]
+    if refusal == "failed_sibling":
+        batch.insert(1, call(ask.engine, "save_booking", "save-1"))
+    else:
+        ask.engine.context.set_tools(
+            ToolsSchema(
+                [FunctionSchema("end_call", "", {"why": {"type": "string"}}, ["why"])]
+            )
+        )
+    sent = _waiting({"message": "Sent."})
+
+    await ask.llm.run_function_calls(batch)
+    if refusal == "failed_sibling":
+        # A save holds the refusal up: these words arrive before it.
+        server.responses.put_nowait(sent)
+        await _until(lambda: _results(ask))
+        save.set()
+        await _until(lambda: _ends(ask))
+    else:
+        await _until(lambda: _ends(ask))
+        server.responses.put_nowait(sent)
+        await _until(lambda: len(_results(ask)) == 2)
+    server.responses.put_nowait(_waiting({"message": "Read."}))
+    server.responses.put_nowait(ANSWER)
+    await _until(lambda: any("answer" in f.result for f in _results(ask)))
+
+    # The refusal, the words after it and the answer. Words that arrived before
+    # the refusal are in its turn; those after it are a turn of their own.
+    turns = 3 if refusal == "failed_sibling" else 4
+    assert await _aggregate(ask, [SleepFrame(0.02)]) == turns
+    assert all(
+        any(said in content for content in _said(ask))
+        for said in ("Sent.", "Read.", "Friday works")
+    )
+    ask.engine.end_call_with_reason.assert_not_awaited()
 
 
 def _hang_up(engine):

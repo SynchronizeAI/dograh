@@ -26,6 +26,7 @@ happens to be active when it lands.
 from __future__ import annotations
 
 import asyncio
+import copy
 import os
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -163,6 +164,10 @@ class AgentRuntime:
     _transition_siblings: dict[str, set[str]] = field(
         default_factory=dict, init=False, repr=False
     )
+    # Batches held quiet for an end transition, with what each item asked for.
+    _ending_batches: dict[str, list[tuple[FunctionCallRunnerItem, bool | None]]] = (
+        field(default_factory=dict, init=False, repr=False)
+    )
     _tool_handlers: dict[
         FunctionCallHandler,
         tuple[
@@ -196,8 +201,7 @@ class AgentRuntime:
         def can_accept() -> bool:
             return engine.agent_can_act(self)
 
-        @wraps(handler)
-        async def bound(params: FunctionCallParams) -> None:
+        async def run(params: FunctionCallParams) -> None:
             tool_call_id = params.tool_call_id
             if is_node_transition and (detail := _invalid_arguments(
                 params.context,
@@ -281,6 +285,23 @@ class AgentRuntime:
             finally:
                 self.tool_tasks.discard(task)
 
+        @wraps(handler)
+        async def bound(params: FunctionCallParams) -> None:
+            if params.tool_call_id not in self._ending_batches:
+                return await run(params)
+            forward = params.result_callback
+
+            async def report(result, *, properties=None):
+                self._reopen_if_not_ending(engine, params.tool_call_id)
+                await forward(result, properties=properties)
+
+            reporting = copy.copy(params)
+            reporting.result_callback = report
+            try:
+                await run(reporting)
+            finally:
+                self._reopen_if_not_ending(engine, params.tool_call_id)
+
         self._tool_handlers[bound] = (
             handler,
             timeout_secs,
@@ -291,15 +312,31 @@ class AgentRuntime:
         )
         return bound
 
+    def _reopen_if_not_ending(self, engine: PipecatEngine, tool_call_id: str) -> None:
+        """A refused end leaves the call going: its batch may make the model speak.
+
+        An open request of that batch would otherwise answer into silence.
+        """
+        if not engine._closing_pending:
+            for item, run_llm in self._ending_batches.pop(tool_call_id, ()):
+                item.run_llm = run_llm
+
     async def _prepare_tool_calls(
         self, llm: LLMService, runner_items: Sequence[FunctionCallRunnerItem]
     ) -> None:
         """Accept the whole batch before a transition can tear down its worker."""
         nodes = getattr(self.workflow, "nodes", None) or {}
-        if self.current_node and nodes and any(
-            edge.get_function_name() == item.function_name and nodes[edge.target].is_end
-            for edge in self.current_node.out_edges for item in runner_items
+        ends = {
+            edge.get_function_name()
+            for edge in (self.current_node.out_edges if self.current_node and nodes else ())
+            if nodes[edge.target].is_end
+        }
+        if ending := next(
+            (i for i in runner_items if i.function_name in ends and not i.error), None
         ):
+            self._ending_batches[ending.tool_call_id] = [
+                (item, item.run_llm) for item in runner_items
+            ]
             for item in runner_items:
                 item.run_llm = False
         round_allowed: bool | None = None

@@ -269,7 +269,7 @@ async def test_the_next_agent_is_told_of_a_request_left_unanswered(ask, server):
     engine.commit_agent(destination, snapshot)
 
     [handoff] = engine.context.messages
-    assert "Request still open, no answer received: ask {" in handoff["content"]
+    assert "this call no longer waits for one: ask {" in handoff["content"]
 
 
 def _watch_call(ask):

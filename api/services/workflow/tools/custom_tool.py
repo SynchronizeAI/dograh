@@ -55,7 +55,11 @@ async def _get_http_client() -> httpx.AsyncClient:
                 return client
             await context.__aexit__(None, None, None)
 
-        context = factory()
+        # A held request keeps its connection; with a cap on connections every
+        # other tool would wait behind the held ones.
+        context = factory(
+            limits=httpx.Limits(max_connections=None, max_keepalive_connections=20)
+        )
         client = await context.__aenter__()
         _http_clients[loop] = (client, context, factory)
         return client

@@ -4,7 +4,7 @@ import asyncio
 import copy
 import json
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
@@ -34,8 +34,8 @@ class ToolExecution:
     delivered: bool = False
     messages: ToolMessageSession | None = None
     result_callback: Any = None
-    waiting: Any = None  # What a background call says ahead of its answer.
-    told: bool = False
+    # What a background call says ahead of its answer, not yet given to the model.
+    waiting: list[Any] = field(default_factory=list)
 
 
 class ToolExecutionOwner:
@@ -74,21 +74,19 @@ class ToolExecutionOwner:
         await self._tell_waiting(execution)
 
     async def _tell_waiting(self, execution: ToolExecution) -> None:
-        if (
-            execution.told
-            or execution.waiting is None
-            or execution.result_callback is None
-            or not self._engine.agent_can_act(self._agent)
+        while (
+            execution.waiting
+            and execution.result_callback is not None
+            and self._engine.agent_can_act(self._agent)
         ):
-            return
-        execution.told = True
-        await execution.result_callback(
-            execution.waiting,
-            properties=FunctionCallResultProperties(
-                is_final=False,
-                run_llm=not getattr(self._engine, "_closing_pending", False),
-            ),
-        )
+            closing = getattr(self._engine, "_closing_pending", False)
+            await execution.result_callback(
+                execution.waiting.pop(0),
+                # Unless the call is closing, the batch decides whether to speak.
+                properties=FunctionCallResultProperties(
+                    is_final=False, run_llm=False if closing else None
+                ),
+            )
 
     async def deliver(self, execution: ToolExecution) -> None:
         if (
@@ -171,10 +169,10 @@ class ToolExecutionOwner:
             execution.pending = True
             if self._finishing or not self._engine.agent_can_act(self._agent):
                 raise asyncio.CancelledError  # before another request is sent
-            # What a background call says while it waits reaches the model once,
-            # ahead of its answer.
-            if execution.cancel_on_finish and execution.waiting is None and data:
-                execution.waiting = data
+            # What a background call says while it waits reaches the model ahead
+            # of its answer. The server leaves the body empty when it has no news.
+            if execution.cancel_on_finish and data:
+                execution.waiting.append(data)
                 await self._tell_waiting(execution)
 
         owned_params._tool_pending = pending

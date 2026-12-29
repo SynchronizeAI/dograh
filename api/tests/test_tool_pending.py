@@ -10,6 +10,7 @@ from pipecat.frames.frames import (
     FunctionCallResultFrame,
     LLMContextFrame,
     LLMMessagesAppendFrame,
+    UserStartedSpeakingFrame,
 )
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
@@ -173,6 +174,47 @@ async def test_202_without_the_header_is_an_answer(ask, server):
 
 
 @pytest.mark.asyncio
+async def test_held_requests_do_not_delay_another_tool():
+    """More requests held open than a client's usual limit of 100 connections."""
+    held = []
+    release = asyncio.Event()
+
+    async def serve(reader, writer):
+        request = await reader.readuntil(b"\r\n\r\n")
+        if request.startswith(b"POST /hold"):
+            held.append(writer)
+            await release.wait()
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+                     b"Connection: close\r\n\r\n{}")
+        writer.close()
+
+    listener = await asyncio.start_server(serve, "127.0.0.1", 0, backlog=256)
+    port = listener.sockets[0].getsockname()[1]
+
+    def tool(path):
+        made = _tool()
+        made.definition["config"]["url"] = f"http://127.0.0.1:{port}/{path}"
+        return made
+
+    waiting = [
+        asyncio.create_task(custom_tool.execute_http_tool(tool("hold"), {}))
+        for _ in range(120)
+    ]
+    try:
+        async with asyncio.timeout(20):
+            while len(held) < 120:
+                await asyncio.sleep(0.01)
+        async with asyncio.timeout(5):
+            result = await custom_tool.execute_http_tool(tool("quick"), {})
+        assert result == {}
+    finally:
+        release.set()
+        await asyncio.gather(*waiting, return_exceptions=True)
+        await custom_tool.close_custom_tool_http_client()
+        listener.close()
+
+
+@pytest.mark.asyncio
 async def test_the_tool_test_screen_does_not_ask_again(server):
     server.responses.put_nowait(PENDING)
 
@@ -186,22 +228,79 @@ def _waiting(words):
     return httpx.Response(202, headers={"X-Tool-Pending": "1"}, json=words)
 
 
+def _said(ask):
+    messages = ask.engine.context.messages
+    return [m["content"] for m in messages if m["role"] == "developer"]
+
+
 @pytest.mark.asyncio
-async def test_what_is_said_while_waiting_reaches_the_model_once(ask, server):
-    first = _waiting({"message": "Sent to the company."})
-    for response in (PENDING, first, _waiting({"message": "Still."}), ANSWER):
+async def test_every_pending_answer_with_words_reaches_the_model(ask, server):
+    sent = _waiting({"message": "Sent to the company."})
+    read = _waiting({"message": "Read by the company."})
+    for response in (sent, PENDING, httpx.Response(202, headers=PENDING.headers), read):
         server.responses.put_nowait(response)
+    server.responses.put_nowait(PENDING)
+    server.responses.put_nowait(ANSWER)
+
+    await ask.llm.run_function_calls([call(ask.engine, "ask")])
+    await _until(lambda: len(_results(ask)) == 3)
+
+    assert [r.result for r in _results(ask)] == [
+        {"message": "Sent to the company."},
+        {"message": "Read by the company."},
+        {"answer": "Friday works"},
+    ]
+    assert [r.properties and r.properties.is_final for r in _results(ask)] == [
+        False,
+        False,
+        None,
+    ]
+    # Each is a turn of its own, the answer after them.
+    assert await _aggregate(ask, [SleepFrame(0.02)]) == 3
+    first, second, last = _said(ask)
+    assert "Sent to the company." in first
+    assert "Read by the company." in second
+    assert "Friday works" in last
+
+
+@pytest.mark.asyncio
+async def test_words_that_arrive_while_the_caller_speaks_wait_for_them(ask, server):
+    for words in ("Sent.", "Read."):
+        server.responses.put_nowait(_waiting({"message": words}))
 
     await ask.llm.run_function_calls([call(ask.engine, "ask")])
     await _until(lambda: len(_results(ask)) == 2)
+    started = [f for f in ask.frames if not isinstance(f, FunctionCallResultFrame)]
+    first, second = _results(ask)
+    ask.frames[:] = [*started, UserStartedSpeakingFrame(), first, second]
 
-    told, answered = _results(ask)
-    assert told.result == {"message": "Sent to the company."}
-    assert not told.properties.is_final
-    assert answered.result == {"answer": "Friday works"}
-    assert await _aggregate(ask, [SleepFrame(0.02)]) == 2
-    said = [m["content"] for m in ask.engine.context.messages if m["role"] == "developer"]
-    assert ["Sent to the company." in said[0], "Friday works" in said[1]] == [True, True]
+    assert await _aggregate(ask) == 0
+    assert ["Sent." in _said(ask)[0], "Read." in _said(ask)[1]] == [True, True]
+    await ask.engine.active_agent.cancel_tools()
+
+
+@pytest.mark.asyncio
+async def test_words_follow_a_batch_that_ends_the_call(ask, server):
+    async def leave(params):
+        await params.result_callback({"left": True})
+
+    ask.llm.register_function(
+        "leave", ask.engine.active_agent.bind_tool(ask.engine, leave)
+    )
+    agent = ask.engine.active_agent
+    agent.current_node = SimpleNamespace(
+        out_edges=[SimpleNamespace(get_function_name=lambda: "leave", target="end")]
+    )
+    agent.workflow = SimpleNamespace(nodes={"end": SimpleNamespace(is_end=True)})
+    server.responses.put_nowait(_waiting({"message": "Sent."}))
+
+    await ask.llm.run_function_calls(
+        [call(ask.engine, "ask", "ask-1"), call(ask.engine, "leave", "leave-1")]
+    )
+    await _until(lambda: len(_results(ask)) == 2)
+
+    assert await _aggregate(ask) == 0
+    await agent.cancel_tools()
 
 
 def _hang_up(engine):
@@ -277,12 +376,14 @@ async def test_an_open_question_does_not_hold_back_another_tools_answer(ask, ser
 
 @pytest.mark.asyncio
 async def test_the_next_agent_is_told_of_a_request_left_unanswered(ask, server):
-    server.responses.put_nowait(PENDING)
+    for words in ("Sent.", "Read."):
+        server.responses.put_nowait(_waiting({"message": words}))
     await ask.llm.run_function_calls([call(ask.engine, "ask")])
-    await _until(lambda: len(server.requests) == 2)
+    await _until(lambda: len(server.requests) == 3)
     engine = ask.engine
 
     await engine.active_agent.cancel_tools()
+    assert [r.result.get("message") for r in _results(ask)][:2] == ["Sent.", "Read."]
     snapshot = build_handoff_snapshot(engine.context, source_agent_name="Reception")
     engine.install_agent = Mock()
     destination = SimpleNamespace(

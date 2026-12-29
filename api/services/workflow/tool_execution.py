@@ -230,6 +230,7 @@ class ToolExecutionOwner:
                 "arguments": dict(params.arguments),
                 "status": status,
                 "result": execution.result,
+                "reply_followed": False,
             }
             self._engine.record_tool_result(record)
             logger.info(

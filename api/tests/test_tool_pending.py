@@ -620,3 +620,22 @@ async def test_an_open_background_tool_leaves_later_tools_their_waiting_lines(as
 
     await _until(lambda: ask.engine.queue_speech.await_count == 1)
     answer.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closing", [False, True])
+async def test_the_record_says_whether_a_reply_followed_the_answer(ask, server, closing):
+    server.responses.put_nowait(ANSWER)
+    # The goodbye is being generated: the answer is still handed to the model.
+    ask.engine._closing_pending = ask.engine._terminal_generation_pending = closing
+
+    await ask.llm.run_function_calls([call(ask.engine, "ask")])
+    await _until(lambda: _results(ask))
+    await _aggregate(ask)
+    [record] = ask.engine._gathered_context["tool_results"]
+    assert record["reply_followed"] is False  # no generation has read it yet
+
+    await ask.engine.create_generation_started_callback()()
+
+    assert record["reply_followed"] is not closing
+    await ask.engine.active_agent.cancel_tools()

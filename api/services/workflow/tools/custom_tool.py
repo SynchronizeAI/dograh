@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 import weakref
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -339,6 +340,7 @@ async def execute_http_tool(
     idempotency_key: str | None = None,
     deadline_ms: int | None = None,
     return_error: bool = False,
+    on_pending: Callable[[], None] | None = None,
 ) -> dict[str, Any] | tuple[dict[str, Any], bool]:
     """Execute an HTTP API tool.
 
@@ -540,15 +542,25 @@ async def execute_http_tool(
         if deadline_ms is not None:
             headers["X-Tool-Deadline-Ms"] = str(deadline_ms)
         client = await _get_http_client()
-        response = await client.request(
-            method=method,
-            url=url,
-            headers=headers,
-            timeout=timeout_seconds,
-            json=None if form_encoded else body,
-            data=serialize_form_body(body) if form_encoded and body else None,
-            params=params,
-        )
+        # 202 with X-Tool-Pending is not an answer yet: the same request is sent
+        # again. Only a caller that can close it passes on_pending.
+        while True:
+            response = await client.request(
+                method=method,
+                url=url,
+                headers=headers,
+                timeout=timeout_seconds,
+                json=None if form_encoded else body,
+                data=serialize_form_body(body) if form_encoded and body else None,
+                params=params,
+            )
+            if not (
+                on_pending
+                and response.status_code == 202
+                and "x-tool-pending" in response.headers
+            ):
+                break
+            on_pending()
         try:
             response_data = response.json()
         except Exception:

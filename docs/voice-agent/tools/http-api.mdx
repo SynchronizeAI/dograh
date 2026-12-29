@@ -148,6 +148,12 @@ For a recording, use `type: "audio"` and its numeric `recording_id` instead of `
 
 The start message is skipped when the agent already spoke in the response that called the tool, so each tool turn has one waiting line. Delayed messages still play after their delay.
 
+### Answers that are not ready yet
+
+During a call, a response with status `202` and the header `X-Tool-Pending` means the work is not finished. Dograh sends the same request again, with the same `Idempotency-Key`, until it gets another response or an error, the tool's timeout ends, or the call ends or moves to another agent. The agent is told nothing in the meantime. Hold each request open until there is something to say or a short while has passed, because the next one is sent at once. A `202` without the header is handled like any other success, and the tool test screen never repeats a request.
+
+For an answer that may take long, set `timeout_ms` to cover the whole wait and enable `run_async`. A tool run that way is not a reply the agent owes: the caller can keep talking, other tools are answered, and the call is not ended for the wait. While it is open the caller is not asked whether they are still there, so only the call's maximum duration and `timeout_ms` bound a silent line. The reply to its answer is owed like any other.
+
 When several tools run together, the first called tool with messages supplies the announcements. Delayed updates stop being scheduled when that tool finishes. If speech holds up several updates, only the latest overdue update is queued. The agent then responds using the tool result.
 
 ### What the agent receives

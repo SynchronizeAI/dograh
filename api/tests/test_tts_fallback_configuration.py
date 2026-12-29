@@ -1,7 +1,7 @@
 """TTS voice-fallback policy validation, resolution, and factory wiring."""
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from pydantic import ValidationError
@@ -121,7 +121,7 @@ def test_no_rules_returns_plain_tts():
     with patch(
         "api.services.pipecat.service_factory.create_single_tts_service"
     ) as create:
-        primary = object()
+        primary = MagicMock()
         create.return_value = primary
         config = tts_configuration()
         assert create_tts_service(config, None) is primary
@@ -156,7 +156,7 @@ def test_broken_backup_returns_primary():
     with patch(
         "api.services.pipecat.service_factory.create_single_tts_service"
     ) as create:
-        primary = object()
+        primary = MagicMock()
         create.side_effect = [primary, RuntimeError("bad")]
         result = create_tts_service(tts_configuration(error_target=backup), None)
     assert result is primary

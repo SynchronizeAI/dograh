@@ -2,8 +2,9 @@
 
 import asyncio
 import contextvars
+import re
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -33,7 +34,7 @@ from pipecat.utils.asyncio.task_manager import TaskManager
 from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.run_context import org_id_var, run_id_var
 
-from api.services.pipecat import fallback_tts
+from api.services.pipecat import fallback_tts, service_factory
 from api.services.pipecat.fallback_tts import FallbackTTSService
 from api.services.pipecat.murf_tts import MurfTTSService
 from api.services.pipecat.termination_funnel_processor import is_terminal_error
@@ -215,6 +216,7 @@ def make_harness(
     backup_connect_error=False,
     primary=None,
     backup=None,
+    tts=None,
 ):
     if primary is None:
         primary = RecordingPrimary(name="PrimaryTTS")
@@ -225,7 +227,7 @@ def make_harness(
         backup.connect_gate = backup_connect_gate
         backup.fail_auth_in_setup = fail_backup_auth
         backup.connect_error = backup_connect_error
-    tts = FallbackTTSService(primary, backup)
+    tts = tts or FallbackTTSService(primary, backup)
     upstream, downstream = Capture(), Capture()
     processors = [upstream]
     if spoken_text:
@@ -1247,3 +1249,92 @@ async def test_active_backup_pauses_campaign_when_switch_runs_outside_the_run(
     finally:
         run_id_var.reset(run_token)
         org_id_var.reset(org_token)
+
+
+class WordsOnlyPrimary(RecordingPrimary):
+    """Like a real provider: text with nothing to say aloud gets no audio."""
+
+    def __init__(self, *, mute=False, **kwargs):
+        super().__init__(pause_frame_processing=False, **kwargs)
+        self.mute = mute
+
+    async def run_tts(self, text, context_id):
+        if self.mute or not any(
+            char.isalnum() for char in re.sub(r"<[^>]*>", "", text)
+        ):
+            self.received_texts.append(text)
+            yield None
+            return
+        async for frame in super().run_tts(text, context_id):
+            yield frame
+
+
+async def build_call_harness(monkeypatch, primary):
+    """The switcher as a call builds it, through ``create_tts_service``."""
+    backup = RecordingBackup(name="BackupTTS")
+    services = iter([primary, backup])
+    monkeypatch.setattr(
+        service_factory,
+        "create_single_tts_service",
+        lambda *args, **kwargs: next(services),
+    )
+    config = MagicMock()
+    config.tts = SimpleNamespace(language="ko")
+    config.tts_fallback = SimpleNamespace(rules=[SimpleNamespace(target=config.tts)])
+    tts = service_factory.create_tts_service(config, MagicMock())
+    harness = make_harness(primary=primary, backup=backup, tts=tts)
+    await harness.setup()
+    await start(harness)
+    return harness
+
+
+async def llm_reply(harness, text):
+    for frame in (
+        LLMFullResponseStartFrame(),
+        LLMTextFrame(text),
+        LLMFullResponseEndFrame(),
+    ):
+        await harness.pipeline.queue_frame(frame)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["<br>", "<br>\n<br/>", " ... "])
+async def test_reply_with_nothing_to_say_keeps_the_primary_voice(monkeypatch, reply):
+    primary = WordsOnlyPrimary(name="PrimaryTTS")
+    harness = await build_call_harness(monkeypatch, primary)
+    await llm_reply(harness, reply)
+    # The waiting line of the tool call that follows.
+    await harness.pipeline.queue_frame(TTSSpeakFrame("네, 잠깐만요."))
+    await eventually(
+        lambda: any(isinstance(f, TTSAudioRawFrame) for f in harness.downstream.frames),
+        what="the waiting line to be spoken",
+    )
+    await asyncio.sleep(0.4)
+    assert [text.strip() for text in primary.received_texts] == ["네, 잠깐만요."]
+    assert harness.backup.received_texts == []
+    assert harness.tts.fallback_metrics["switched"] == 0
+    await harness.pipeline.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_words_without_audio_still_switch(monkeypatch):
+    primary = WordsOnlyPrimary(name="PrimaryTTS", mute=True)
+    harness = await build_call_harness(monkeypatch, primary)
+    await llm_reply(harness, "네, 알겠습니다.")
+    await eventually(
+        lambda: harness.tts.fallback_metrics["switched"] == 1,
+        what="the switch to the backup",
+    )
+    await harness.pipeline.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_provider_error_still_switches(monkeypatch):
+    primary = FailingPrimary(name="PrimaryTTS")
+    harness = await build_call_harness(monkeypatch, primary)
+    await llm_reply(harness, "네, 알겠습니다.")
+    await eventually(
+        lambda: harness.backup.received_texts, what="the backup to speak the reply"
+    )
+    assert harness.tts.fallback_metrics["switched"] == 1
+    await harness.pipeline.cleanup()

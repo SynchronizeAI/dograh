@@ -45,7 +45,10 @@ def test_sentence_release_configuration_is_default_off(configuration):
 
 
 def test_factory_installs_sentence_release_aggregator_for_opted_in_tts(monkeypatch):
-    service = SimpleNamespace(_text_aggregator=SimpleTextAggregator())
+    service = SimpleNamespace(
+        _text_aggregator=SimpleTextAggregator(),
+        add_text_transformer=lambda _transform: None,
+    )
     configuration = SimpleNamespace(
         tts=SimpleNamespace(sentence_release_enabled=True, language="en"),
         stt=None,

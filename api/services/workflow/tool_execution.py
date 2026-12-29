@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import json
 import random
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -26,6 +27,7 @@ class ToolExecution:
     task: asyncio.Task[None] | None = None
     cancel_on_finish: bool = False
     pending: bool = False  # Only waiting for an answer: safe to close.
+    unanswered: str | None = None  # What was asked, if closed while waiting.
     result: Any = None
     properties: FunctionCallResultProperties | None = None
     received_result: bool = False
@@ -185,6 +187,8 @@ class ToolExecutionOwner:
             fail("unknown", "tool_cancelled")
             if execution.pending:
                 execution.properties.run_llm = False
+                asked = json.dumps(dict(params.arguments), ensure_ascii=False, default=str)
+                execution.unanswered = f"{params.function_name} {asked}"
             raise
         except Exception as exc:  # noqa: BLE001 - isolate failures of arbitrary tool handlers
             fail("error", "tool_internal_error")
@@ -220,6 +224,9 @@ class ToolExecutionOwner:
         for execution in self._executions.values():
             if execution.messages:
                 execution.messages.stop()
+
+    def unanswered(self) -> list[str]:
+        return [e.unanswered for e in self._executions.values() if e.unanswered]
 
     def release_background(self) -> None:
         """Background tools do not keep later tools from their waiting lines."""

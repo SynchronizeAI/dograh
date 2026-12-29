@@ -2367,7 +2367,9 @@ class PipecatEngine:
             complete_handoff_message,
         )
 
-        self.context.set_messages([complete_handoff_message(self.context, snapshot)])
+        unanswered = self.active_agent.unanswered_requests()
+        handoff = complete_handoff_message(self.context, snapshot, unanswered)
+        self.context.set_messages([handoff])
         self.context.set_tools(runtime.tools)
         self.context.set_otel_span_name(f"llm-{runtime.current_node.name}")
         runtime.entered_at = time.time()

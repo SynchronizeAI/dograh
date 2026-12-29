@@ -19,6 +19,7 @@ from pydantic import TypeAdapter
 
 from api.schemas.tool import ToolMessages
 from api.services.pipecat.speech_playback import PlaybackOutcome
+from api.services.workflow.agent_handoff_context import build_handoff_snapshot
 from api.services.workflow.pipecat_engine_custom_tools import CustomToolManager
 from api.services.workflow.tools import custom_tool
 from api.tests.test_tool_calls_after_hangup import call, running_engine  # noqa: F401
@@ -248,6 +249,27 @@ async def test_an_open_question_does_not_hold_back_another_tools_answer(ask, ser
 
     assert await _aggregate(ask) == 1
     await ask.engine.active_agent.cancel_tools()
+
+
+@pytest.mark.asyncio
+async def test_the_next_agent_is_told_of_a_request_left_unanswered(ask, server):
+    server.responses.put_nowait(PENDING)
+    await ask.llm.run_function_calls([call(ask.engine, "ask")])
+    await _until(lambda: len(server.requests) == 2)
+    engine = ask.engine
+
+    await engine.active_agent.cancel_tools()
+    snapshot = build_handoff_snapshot(engine.context, source_agent_name="Reception")
+    engine.install_agent = Mock()
+    destination = SimpleNamespace(
+        visit_id="billing",
+        tools=engine.context.tools,
+        current_node=SimpleNamespace(name="Billing"),
+    )
+    engine.commit_agent(destination, snapshot)
+
+    [handoff] = engine.context.messages
+    assert "Request still open, no answer received: ask {" in handoff["content"]
 
 
 def _watch_call(ask):

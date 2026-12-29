@@ -368,6 +368,10 @@ class AgentRuntime:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
+    def unanswered_requests(self) -> list[str]:
+        owner = self._tool_execution_owner
+        return owner.unanswered() if owner else []
+
     def stop_tool_messages(self) -> None:
         if self._tool_execution_owner is not None:
             self._tool_execution_owner.stop_messages()

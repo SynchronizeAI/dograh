@@ -45,7 +45,6 @@ def build_pipeline(
     termination_funnel,
     answer_supervisor=None,
     opening_input=None,
-    repetition_watchdog=None,
     caller_audio_hold=None,
 ):
     """Build the call pipeline: everything that lives for the whole call.
@@ -85,12 +84,6 @@ def build_pipeline(
         processors.append(opening_input)
 
     processors.append(user_context_aggregator)
-
-    # The watchdog reads the inference's own context frame, so it rides
-    # between the aggregator that emits it and the generation stage that
-    # consumes it; speech frames pass through it untouched.
-    if repetition_watchdog is not None:
-        processors.append(repetition_watchdog)
 
     if answer_supervisor is not None:
         processors.append(answer_supervisor.llm_gate())
@@ -226,7 +219,6 @@ def build_realtime_pipeline(
     pipeline_metrics_aggregator,
     termination_funnel,
     opening_input=None,
-    repetition_watchdog=None,
     caller_audio_hold=None,
 ):
     """Build a pipeline for realtime (speech-to-speech) LLM services.
@@ -243,7 +235,6 @@ def build_realtime_pipeline(
         *([caller_audio_hold] if caller_audio_hold is not None else []),
         *([opening_input] if opening_input is not None else []),
         user_context_aggregator,
-        *([repetition_watchdog] if repetition_watchdog is not None else []),
         call_monitor_processor,
         realtime_llm,
     ]

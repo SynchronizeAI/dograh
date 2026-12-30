@@ -1,0 +1,382 @@
+"""An end transition is a wish: whoever is on the line can still go on speaking.
+
+The pipeline uses production's turn-start and mute strategies, so a short word
+said over the goodbye is held and accepted as it would be on a real call.
+"""
+
+import asyncio
+import time
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from pipecat.frames.frames import LLMContextFrame, TranscriptionFrame
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.worker import PipelineWorker
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import (
+    LLMAssistantAggregatorParams,
+    LLMContextAggregatorPair,
+    LLMUserAggregatorParams,
+)
+from pipecat.tests import MockLLMService, MockTTSService
+from pipecat.tests.mock_transport import MockTransport
+from pipecat.transports.base_transport import TransportParams
+from pipecat.utils.enums import EndTaskReason
+
+from api.schemas.llm_fallback import ErrorCondition
+from api.services.pipecat.agent_generation_processor import AgentGenerationProcessor
+from api.services.pipecat.fallback_llm import FallbackLLMProcessor, FallbackRoute
+from api.services.pipecat.run_pipeline import (
+    _create_non_realtime_user_turn_strategies,
+    _create_user_mute_strategies,
+)
+from api.services.workflow.dto import (
+    EdgeDataDTO,
+    EndCallNodeData,
+    Position,
+    ReactFlowDTO,
+    RFEdgeDTO,
+    RFNodeDTO,
+    StartCallNodeData,
+)
+from api.services.workflow.pipecat_engine import PipecatEngine
+from api.services.workflow.workflow_graph import WorkflowGraph
+from api.tests.pipecat_test_utils import run_engine_test_pipeline
+
+IDLE = 1.0
+# The turn-start settings the phone workflows run with.
+TURNS = {"turn_start_min_words": 2, "turn_start_ack_filter": True}
+ANSWER = "네, 듣고 있어요."
+
+
+def workflow(refusal: bool) -> WorkflowGraph:
+    at = Position(x=0, y=0)
+    return WorkflowGraph(
+        ReactFlowDTO(
+            nodes=[
+                RFNodeDTO(
+                    id="talk",
+                    type="startCall",
+                    position=at,
+                    data=StartCallNodeData(
+                        name="talk", prompt="talk", allow_interrupt=True
+                    ),
+                ),
+                # An end node does not allow interruption; a wished end still
+                # mutes nobody.
+                RFNodeDTO(
+                    id="bye",
+                    type="endCall",
+                    position=at,
+                    data=EndCallNodeData(
+                        name="bye", prompt="say goodbye", ends_at_once=refusal
+                    ),
+                ),
+            ],
+            edges=[
+                RFEdgeDTO(
+                    id="talk-bye",
+                    source="talk",
+                    target="bye",
+                    data=EdgeDataDTO(label="end_call", condition="nothing is left"),
+                )
+            ],
+        )
+    )
+
+
+def end_call(words: str | None = "네, 말씀하세요."):
+    if words is None:
+        return MockLLMService.create_function_call_chunks("end_call", {}, "c1")
+    return MockLLMService.create_mixed_chunks(
+        text=words, function_name="end_call", arguments={}, tool_call_id="c1"
+    )
+
+
+def end_call_beside_a_tool():
+    calls = MockLLMService.create_multiple_function_call_chunks(
+        [
+            {"name": "note", "arguments": {}, "tool_call_id": "n1"},
+            {"name": "end_call", "arguments": {}, "tool_call_id": "c1"},
+        ]
+    )
+    return MockLLMService.create_text_chunks("네, 말씀하세요.")[:-1] + calls
+
+
+class Call:
+    def __init__(self, steps, *, wrapped=False, refusal=False, idle=IDLE):
+        self.model = MockLLMService(
+            mock_steps=steps, chunk_delay=0.05, enable_direct_mode=wrapped
+        )
+        llm = self.model
+        if wrapped:
+            spare = MockLLMService(mock_steps=[], enable_direct_mode=True)
+            llm = FallbackLLMProcessor(
+                self.model,
+                routes=[FallbackRoute(ErrorCondition(type="error"), spare)],
+            )
+
+        async def note(params):
+            await params.result_callback({"status": "ok"})
+
+        llm.register_function("note", note)
+        tts = MockTTSService(mock_audio_duration_ms=800, frame_delay=0)
+        self.transport = MockTransport(
+            generate_audio=True,
+            params=TransportParams(
+                audio_in_enabled=True,
+                audio_out_enabled=True,
+                audio_out_end_silence_secs=0,
+            ),
+        )
+        self.llm, self.context = llm, LLMContext()
+        self.engine = engine = PipecatEngine(
+            llm=llm,
+            context=self.context,
+            workflow=workflow(refusal),
+            call_context_vars={},
+            workflow_run_id=1,
+        )
+        pair = LLMContextAggregatorPair(
+            self.context,
+            assistant_params=LLMAssistantAggregatorParams(),
+            user_params=LLMUserAggregatorParams(
+                user_turn_strategies=_create_non_realtime_user_turn_strategies(
+                    TURNS, uses_external_turns=False
+                ),
+                should_interrupt=engine.should_interrupt_user_turn,
+                user_mute_strategies=_create_user_mute_strategies(engine, None),
+                user_idle_timeout=0,
+            ),
+        )
+        self.task = PipelineWorker(
+            Pipeline(
+                [
+                    self.transport.input(),
+                    pair.user(),
+                    engine.call_monitor,
+                    llm,
+                    AgentGenerationProcessor(
+                        generation_started_callback=engine.create_generation_started_callback()
+                    ),
+                    tts,
+                    self.transport.output(),
+                    pair.assistant(),
+                ]
+            ),
+            enable_rtvi=False,
+        )
+        engine.call_worker = self.task
+        engine.call_monitor.bind_user(pair.user(), idle_timeout=idle)
+        self.said: list[str] = []
+        self.speaking = False
+        self.stopped_at = 0.0
+        self.transport.output().add_event_handler("on_before_push_frame", self._out)
+
+    def _out(self, _processor, frame):
+        name = type(frame).__name__
+        if name == "BotStartedSpeakingFrame":
+            self.speaking = True
+        elif name == "BotStoppedSpeakingFrame":
+            self.speaking = False
+            self.stopped_at = time.monotonic()
+        elif name == "TTSTextFrame":
+            self.said.append(frame.text)
+
+    async def until(self, condition):
+        async with asyncio.timeout(10):
+            while not condition():
+                await asyncio.sleep(0.01)
+
+    async def hears(self, words):
+        await self.task.queue_frame(TranscriptionFrame(words, "u", "now"))
+
+    async def run(self, person=None):
+        async def ready():
+            await self.engine.set_node("talk")
+            speaker.append(asyncio.create_task(person(self) if person else idle()))
+            await self.llm.queue_frame(LLMContextFrame(self.context))
+
+        async def idle():
+            return None
+
+        speaker: list[asyncio.Task] = []
+        with patch(
+            "api.db:db_client.get_organization_id_by_workflow_run_id",
+            new_callable=AsyncMock,
+            return_value=1,
+        ):
+            await run_engine_test_pipeline(
+                self.task, self.engine, self.transport, on_ready=ready
+            )
+        await speaker[0]
+        self.ended_at = time.monotonic()
+        return await self.engine.get_gathered_context()
+
+    @property
+    def heard(self):
+        return [m["content"] for m in self.context.get_messages() if m.get("role") == "user"]
+
+
+def speaks(words, when):
+    async def person(call):
+        await call.until(lambda: when(call))
+        await asyncio.sleep(0.2)
+        await call.hears(words)
+
+    return person
+
+
+def over_the_goodbye(call):
+    return call.speaking
+
+
+def after_the_wish(call):
+    return call.engine.end_wished
+
+
+def after_the_goodbye(call):
+    return call.engine.end_wished and call.said and not call.speaking
+
+
+@pytest.fixture(params=[False, True], ids=["plain", "behind_fallback"])
+def wrapped(request):
+    return request.param
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", [over_the_goodbye, after_the_wish, after_the_goodbye])
+async def test_the_person_goes_on_and_is_answered(wrapped, when):
+    call = Call([end_call(), MockLLMService.create_text_chunks(ANSWER)], wrapped=wrapped)
+    context = await call.run(speaks("나도 할 말 있어요", when))
+
+    assert call.heard == ["나도 할 말 있어요"]
+    assert ANSWER in "".join(call.said)
+    assert call.model.get_current_step() == 2
+    # The talk went on, so it is the idle handling that ends it, not the wish.
+    assert context["call_status"] != EndTaskReason.END_CALL.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("word", ["저기", "네"])
+async def test_one_word_over_the_goodbye_is_answered(wrapped, word):
+    call = Call([end_call(), MockLLMService.create_text_chunks(ANSWER)], wrapped=wrapped)
+    await call.run(speaks(word, over_the_goodbye))
+
+    assert call.heard == [word]
+    assert ANSWER in "".join(call.said)
+
+
+@pytest.mark.asyncio
+async def test_a_sound_no_turn_is_made_of_still_takes_the_wish_back(wrapped):
+    # The acknowledgement filter makes no turn of it; the model is asked anyway.
+    call = Call([end_call(), MockLLMService.create_text_chunks(ANSWER)], wrapped=wrapped)
+    call.engine.call_monitor.response_timeout = 4.0
+
+    async def person(call):
+        await call.until(lambda: call.speaking)
+        await asyncio.sleep(0.3)
+        await call.hears("네네")
+
+    context = await call.run(person)
+
+    assert ANSWER in "".join(call.said)
+    assert context["call_status"] != EndTaskReason.PIPELINE_ERROR.value
+
+
+@pytest.mark.asyncio
+async def test_an_end_beside_another_tool_can_be_taken_back(wrapped):
+    call = Call(
+        [end_call_beside_a_tool(), MockLLMService.create_text_chunks(ANSWER)],
+        wrapped=wrapped,
+    )
+    await call.run(speaks("하나 더 있어요", over_the_goodbye))
+
+    assert call.heard == ["하나 더 있어요"]
+    assert ANSWER in "".join(call.said)
+
+
+@pytest.mark.asyncio
+async def test_a_goodbye_generated_for_a_wordless_end_can_be_answered(wrapped):
+    call = Call(
+        [
+            end_call(None),
+            MockLLMService.create_text_chunks("좋은 하루 보내세요."),
+            MockLLMService.create_text_chunks(ANSWER),
+        ],
+        wrapped=wrapped,
+    )
+    await call.run(speaks("잠시만 더 여쭐게요", over_the_goodbye))
+
+    assert call.heard == ["잠시만 더 여쭐게요"]
+    assert ANSWER in "".join(call.said)
+
+
+@pytest.mark.asyncio
+async def test_thanks_after_the_goodbye_then_silence_ends_the_call(wrapped):
+    call = Call(
+        [end_call("좋은 하루 보내세요."), end_call("네, 들어가세요.")], wrapped=wrapped
+    )
+    context = await call.run(speaks("네, 감사합니다", after_the_goodbye))
+
+    assert "네, 들어가세요." in "".join(call.said)
+    assert context["call_status"] == EndTaskReason.END_CALL.value
+    assert context["ended_by"] == "ai"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words", ["네, 말씀하세요.", None])
+async def test_no_answer_ends_after_the_idle_setting_without_a_reminder(wrapped, words):
+    goodbye = [MockLLMService.create_text_chunks("좋은 하루 보내세요.")]
+    call = Call([end_call(words), *([] if words else goodbye)], wrapped=wrapped)
+    context = await call.run()
+
+    assert context["call_status"] == EndTaskReason.END_CALL.value
+    assert context["ended_by"] == "ai"
+    assert "".join(call.said) == (words or "좋은 하루 보내세요.")
+    assert call.ended_at - call.stopped_at >= IDLE * 0.9
+
+
+@pytest.mark.asyncio
+async def test_an_open_background_question_does_not_hold_a_wished_end():
+    call = Call([end_call()])
+
+    async def person(call):
+        await call.until(lambda: call.engine.end_wished)
+        call.engine.call_monitor._background_tools["q"] = call.llm
+
+    context = await call.run(person)
+
+    assert context["ended_by"] == "ai"
+
+
+@pytest.mark.asyncio
+async def test_a_hang_up_by_the_far_side_is_reported_as_theirs():
+    call = Call([end_call()], idle=30)
+
+    async def person(call):
+        await call.until(lambda: after_the_goodbye(call))
+        await call.engine.end_call_with_reason(
+            EndTaskReason.USER_HANGUP.value, abort_immediately=True
+        )
+
+    context = await call.run(person)
+
+    assert context["call_status"] == EndTaskReason.USER_HANGUP.value
+    assert context["ended_by"] == "far_side"
+
+
+@pytest.mark.asyncio
+async def test_after_a_refusal_nothing_more_is_heard(wrapped):
+    call = Call(
+        [end_call(None), MockLLMService.create_text_chunks("통화를 마칠게요.")],
+        wrapped=wrapped,
+        refusal=True,
+        idle=30,
+    )
+    context = await call.run(speaks("잠깐만 더 얘기할게요", over_the_goodbye))
+
+    assert call.heard == []
+    assert call.model.get_current_step() == 2
+    assert context["call_status"] == EndTaskReason.END_CALL.value
+    assert context["ended_by"] == "ai"

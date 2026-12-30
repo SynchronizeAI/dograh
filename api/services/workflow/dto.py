@@ -612,6 +612,8 @@ class EndCallNodeData(
     _ExtractionNodeDataMixin,
 ):
     is_end: bool = spec_field(default=True, spec_exclude=True)
+    # For a refusal of the recording: nothing more is heard once it is chosen.
+    ends_at_once: bool = spec_field(default=False, spec_exclude=True)
 
 
 @node_spec(

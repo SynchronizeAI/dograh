@@ -103,6 +103,7 @@ def create_generation_started_callback(
         logger.debug("LLM generation started in callback processor")
         # Clear reference text from previous generation
         engine._current_llm_generation_reference_text = ""
+        engine._unanswered_words = False
 
     return handle_generation_started
 

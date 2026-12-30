@@ -68,6 +68,7 @@ class CallMonitorProcessor(FrameProcessor):
         on_user_idle: Callable[[int], Awaitable[None]],
         conversation_enabled: Callable[[], bool],
         greeting_finished: Callable[[], bool] = lambda: False,
+        end_wished: Callable[[], bool] = lambda: False,
         response_timeout: float = 35,
         tool_timeout: float = 180,
         max_call_duration_seconds: int = DEFAULT_MAX_CALL_DURATION_SECONDS,
@@ -82,6 +83,7 @@ class CallMonitorProcessor(FrameProcessor):
         self._on_user_idle = on_user_idle
         self._conversation_enabled = conversation_enabled
         self._greeting_finished = greeting_finished
+        self._end_wished = end_wished
         self._user_spoke_after_greeting = False
         self._sources: dict[FrameProcessor, Callable[[], bool]] = {}
         self._response_watch: _ResponseWatch | None = None
@@ -217,7 +219,11 @@ class CallMonitorProcessor(FrameProcessor):
             and not self._bot_speaking
             and not self._response_watch
             and not self._playbacks
-            and not any(map(self._source_enabled, self._background_tools.values()))
+            # A call the AI wished to end does not wait for its background tools.
+            and (
+                self._end_wished()
+                or not any(map(self._source_enabled, self._background_tools.values()))
+            )
             and self.user_aggregator is not None
             and self.user_idle_timeout > 0
         )
@@ -239,7 +245,11 @@ class CallMonitorProcessor(FrameProcessor):
         self._cancel_deadline()
         self._deadline_kind = "idle"
         timeout = self.user_idle_timeout
-        if not self._user_spoke_after_greeting and self._greeting_finished():
+        if (
+            not self._end_wished()
+            and not self._user_spoke_after_greeting
+            and self._greeting_finished()
+        ):
             timeout = min(timeout, 3.0)
         self._deadline = asyncio.get_running_loop().call_later(
             timeout, self._idle_expired, self._revision

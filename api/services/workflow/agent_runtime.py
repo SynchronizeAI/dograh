@@ -317,7 +317,7 @@ class AgentRuntime:
 
         An open request of that batch would otherwise answer into silence.
         """
-        if not engine._closing_pending:
+        if not (engine._closing_pending or engine.end_wished):
             for item, run_llm in self._ending_batches.pop(tool_call_id, ()):
                 item.run_llm = run_llm
 

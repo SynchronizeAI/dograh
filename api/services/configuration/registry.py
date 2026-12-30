@@ -570,6 +570,11 @@ class OpenAILLMService(BaseChatLLMConfiguration):
         description="Call the model through OpenAI's Responses API, over one kept "
         "connection. For models that call tools only there.",
     )
+    enable_prompt_cache_warmup: bool = Field(
+        default=False,
+        description="With the Responses API, prewarm the prompt cache while the "
+        "greeting plays.",
+    )
 
 
 @register_llm(provider=ATLASCLOUD_PROVIDER)

@@ -23,6 +23,7 @@ from websockets.asyncio.server import serve
 
 from api.schemas.ai_model_configuration import EffectiveAIModelConfiguration
 from api.services.configuration.registry import OpenAILLMService as OpenAIConfig
+from api.services.pipecat.gemini_prefix_cache import warm_prompt_cache
 from api.services.pipecat.service_factory import (
     DograhOpenAIResponsesLLMService,
     OpenAILLMService,
@@ -240,3 +241,24 @@ async def test_a_speculative_tool_call_waits_for_the_turn(commit, backup):
     # A backup composite holds the call; a lone service withdraws and asks again.
     assert ran == ([True] if commit and backup else [])
     assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_prompt_is_prewarmed_once_when_configured():
+    tools = ToolsSchema([FunctionSchema("look_up", "Look up", {}, [])])
+    context = LLMContext([{"role": "assistant", "content": "Hello."}], tools)
+    for enabled, expected in ((False, 0), (True, 1)):
+        service = _service(use_responses_api=True, enable_prompt_cache_warmup=enabled)
+        service._settings.system_instruction = "Answer the phone."
+        service._client = AsyncMock()
+        service._client.responses.create.return_value.usage = None
+        await warm_prompt_cache(service, context)
+        await warm_prompt_cache(service, context)
+        await asyncio.sleep(0.1)
+        sent = service._client.responses.create
+        assert sent.await_count == expected
+
+    request = sent.await_args.kwargs
+    assert request["extra_body"] == {"prompt_cache_options": {"prewarm": True}}
+    assert request["input"] == [{"role": "developer", "content": "Answer the phone."}]
+    assert request["tools"][0]["name"] == "look_up" and request["stream"] is False

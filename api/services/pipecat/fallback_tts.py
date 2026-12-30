@@ -358,7 +358,13 @@ class FallbackTTSService(ServiceSwitcher[_SwitchOnFirstError]):
                 self._open_primary_contexts[context_id] = frame
             elif isinstance(frame, TTSStoppedFrame):
                 self._open_primary_contexts.pop(context_id, None)
-                if context_id and context_id == self._request_context_id:
+                # A stop with no audio before it keeps the text: the error that
+                # says nothing was received comes after, and the backup says it.
+                if (
+                    context_id
+                    and context_id == self._request_context_id
+                    and self._request_audio_duration > 0
+                ):
                     self._request_text = ""
                     self._request_context_id = None
                     self._request_audio_duration = 0.0

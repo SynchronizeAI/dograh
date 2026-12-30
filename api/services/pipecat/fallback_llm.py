@@ -472,6 +472,8 @@ class FallbackLLMProcessor(LLMService):
                 attempt.error = ErrorFrame(
                     error="LLM completed without answer output", processor=self
                 )
+                # The model did complete; the call monitor tells it from a failure.
+                attempt.error.metadata["dograh_completed_empty"] = True
             attempt.race.changed.set()
             _attempt.reset(token)
 

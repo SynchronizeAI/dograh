@@ -103,14 +103,27 @@ def end_call_beside_a_tool():
     return MockLLMService.create_text_chunks("네, 말씀하세요.")[:-1] + calls
 
 
+FAILS = "the model fails"
+
+
+class Model(MockLLMService):
+    async def get_chat_completions(self, context):
+        if self._get_current_chunks() == FAILS:
+            self._advance_step()
+            raise RuntimeError("model unavailable")
+        return await super().get_chat_completions(context)
+
+
 class Call:
-    def __init__(self, steps, *, wrapped=False, refusal=False, idle=IDLE):
-        self.model = MockLLMService(
+    def __init__(
+        self, steps, *, wrapped=False, refusal=False, idle=IDLE, backup=()
+    ):
+        self.model = Model(
             mock_steps=steps, chunk_delay=0.05, enable_direct_mode=wrapped
         )
         llm = self.model
         if wrapped:
-            spare = MockLLMService(mock_steps=[], enable_direct_mode=True)
+            spare = MockLLMService(mock_steps=list(backup), enable_direct_mode=True)
             llm = FallbackLLMProcessor(
                 self.model,
                 routes=[FallbackRoute(ErrorCondition(type="error"), spare)],
@@ -120,6 +133,13 @@ class Call:
             await params.result_callback({"status": "ok"})
 
         llm.register_function("note", note)
+        self.looked_up = asyncio.Event()
+
+        async def lookup(params):
+            await self.looked_up.wait()
+            await params.result_callback({"answer": "friday"})
+
+        llm.register_function("lookup", lookup, cancel_on_interruption=False)
         tts = MockTTSService(mock_audio_duration_ms=800, frame_delay=0)
         self.transport = MockTransport(
             generate_audio=True,
@@ -497,3 +517,54 @@ async def test_an_interrupted_answer_tells_the_model_what_was_not_played(wrapped
     ]
     assert len(told) == 1
     assert "cut off" in told[0] and answer in told[0]
+
+
+def look_up_then_end():
+    return [
+        MockLLMService.create_mixed_chunks(
+            text="찾아볼게요.", function_name="lookup", arguments={}, tool_call_id="l1"
+        ),
+        end_call(),
+    ]
+
+
+async def ends_while_a_question_is_open(call):
+    await call.until(lambda: "찾아" in "".join(call.said) and not call.speaking)
+    await asyncio.sleep(0.2)
+    await call.hears("네, 부탁드려요")
+    await call.until(lambda: after_the_goodbye(call) and "말씀" in "".join(call.said))
+    await asyncio.sleep(0.2)
+    call.looked_up.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["", "금요일로 확인됐어요."])
+async def test_a_background_result_during_the_wish_then_silence_ends(wrapped, answer):
+    call = Call(
+        [*look_up_then_end(), MockLLMService.create_text_chunks(answer)],
+        wrapped=wrapped,
+    )
+    call.engine.call_monitor.response_timeout = 4.0
+    context = await call.run(ends_while_a_question_is_open)
+
+    assert call.model.get_current_step() == 3
+    assert "".join(call.said).endswith("말씀하세요." + answer)
+    assert context["call_status"] == EndTaskReason.END_CALL.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backup", [True, False])
+async def test_a_failed_generation_during_the_wish_is_not_an_answer(backup):
+    goodbye = MockLLMService.create_text_chunks(GOODBYE)
+    call = Call(
+        [end_call(None), FAILS],
+        wrapped=backup,
+        backup=[goodbye] if backup else (),
+    )
+    call.engine.call_monitor.response_timeout = 3.0
+    context = await call.run()
+
+    assert "".join(call.said) == (GOODBYE if backup else "")
+    assert context["call_status"] == (
+        EndTaskReason.END_CALL if backup else EndTaskReason.PIPELINE_ERROR
+    ).value

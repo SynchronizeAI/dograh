@@ -13,17 +13,21 @@ from pipecat.frames.frames import (
     BotSpeakingFrame,
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
+    ErrorFrame,
     Frame,
     FunctionCallCancelFrame,
     FunctionCallInProgressFrame,
     FunctionCallResultFrame,
     FunctionCallsStartedFrame,
     HeartbeatFrame,
+    LLMFullResponseEndFrame,
+    LLMTextFrame,
     StartFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.utils.text.alnum_utils import has_alnum
 
 
 @dataclass
@@ -38,6 +42,9 @@ class _ResponseWatch:
     awaiting_generation: bool = False
     awaiting_tool_response: bool = False
     latest_scope: str | None = None
+    # Of the latest generation: it said something; it did not complete.
+    worded: bool = False
+    failed: bool = False
     scopes: set[str] = field(default_factory=set)
     audible_scopes: set[str] = field(default_factory=set)
     finished_scopes: set[str] = field(default_factory=set)
@@ -490,7 +497,17 @@ class CallMonitorProcessor(FrameProcessor):
         watch = self._response_watch
         if not watch or watch.source is not source:
             return
-        if isinstance(frame, FunctionCallsStartedFrame):
+        if isinstance(frame, LLMTextFrame):
+            watch.worded = watch.worded or has_alnum(frame.text)
+        elif (
+            isinstance(frame, ErrorFrame)
+            and not frame.metadata.get("dograh_completed_empty")
+        ) or (
+            isinstance(frame, LLMFullResponseEndFrame)
+            and frame.metadata.get("dograh_response_outcome")
+        ):
+            watch.failed = True
+        elif isinstance(frame, FunctionCallsStartedFrame):
             new_ids = {call.tool_call_id for call in frame.function_calls} - watch.tools
             if new_ids:
                 if not watch.tools:
@@ -536,6 +553,7 @@ class CallMonitorProcessor(FrameProcessor):
         watch = self._start_response(source, confirmed=not self._user_turn_active)
         watch.scopes.add(speech_id)
         watch.latest_scope = speech_id
+        watch.worded = watch.failed = False
         watch.awaiting_generation = False
         if not watch.tools:
             watch.awaiting_tool_response = False
@@ -589,10 +607,23 @@ class CallMonitorProcessor(FrameProcessor):
         self._complete_response(watch)
 
     def _complete_response(self, watch: _ResponseWatch) -> None:
+        answered = (
+            watch.latest_scope in watch.audible_scopes
+            and watch.latest_scope in watch.finished_scopes
+        )
+        # While the AI wishes to end, nothing to say is an answer too: a
+        # generation that completed empty, or a tool that asked for none.
+        if not answered and self._end_wished():
+            answered = (
+                not self._playbacks
+                if watch.latest_scope is None
+                else watch.latest_scope in watch.finished_scopes
+                and not watch.worded
+                and not watch.failed
+            )
         if (
             watch.confirmed
-            and watch.latest_scope in watch.audible_scopes
-            and watch.latest_scope in watch.finished_scopes
+            and answered
             and not watch.tools
             and not watch.awaiting_generation
             and not watch.awaiting_tool_response
@@ -600,8 +631,8 @@ class CallMonitorProcessor(FrameProcessor):
             self.cancel()
             self._waiting_for_user = True
             self._arm_idle()
-        # Empty and tool-only generations keep the deadline until their
-        # continuation actually reaches output.
+        # Otherwise empty and tool-only generations keep the deadline until
+        # their continuation actually reaches output.
 
     def on_playback_cancelled(self, outcome: PlaybackOutcome) -> None:
         self._bot_speaking = False

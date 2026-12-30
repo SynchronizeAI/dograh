@@ -599,10 +599,10 @@ class PipecatEngine:
                     if self._unanswered_words:
                         await self._take_back_end()
                     closing = words
-                    if goodbye_due and self.end_wished:
+                    if at_once and goodbye_due:
                         closing = self.speech_playback.expect_response(
                             source=agent.llm,
-                            mute_user=at_once,
+                            mute_user=True,
                             timeout=CLOSING_PLAYBACK_TIMEOUT_SECONDS,
                         )
 
@@ -625,20 +625,6 @@ class PipecatEngine:
                             elif failed:
                                 reason = EndTaskReason.PIPELINE_ERROR
                             await self.end_call_with_reason(reason.value)
-                    elif next_node.is_end:
-                        silent = not run_llm
-                        if goodbye_due and closing:
-                            await closing.wait()
-                            # The model was asked and answered with nothing.
-                            silent = (
-                                self.end_wished
-                                and closing.outcome is PlaybackOutcome.FAILED
-                                and not self.speech_playback.latest_response(agent.llm)
-                            )
-                        if silent:
-                            # No speech is coming: listen for silence.
-                            self.call_monitor.cancel()
-                            self.call_monitor.resume()
 
                 result = {"status": "done"}
                 if next_node.is_end and not at_once:

@@ -167,7 +167,9 @@ class CustomToolManager:
             return []
 
         try:
-            tools = await db_client.get_tools_by_uuids(tool_uuids, organization_id)
+            tools = self._available(
+                await db_client.get_tools_by_uuids(tool_uuids, organization_id)
+            )
 
             schemas: list[FunctionSchema] = []
             for tool in tools:
@@ -225,6 +227,17 @@ class CustomToolManager:
             logger.error(f"Failed to fetch custom tools: {e}")
             return []
 
+    def _available(self, tools: list) -> list:
+        """The node's tools without those the pre-call named as not applying."""
+        unavailable = self._engine._gathered_context.get("unavailable_tools")
+        if not unavailable:
+            return tools
+        return [
+            tool
+            for tool in tools
+            if tool_to_function_schema(tool)["function"]["name"] not in unavailable
+        ]
+
     async def register_handlers(
         self,
         tool_uuids: list[str],
@@ -246,7 +259,9 @@ class CustomToolManager:
             return
 
         try:
-            tools = await db_client.get_tools_by_uuids(tool_uuids, organization_id)
+            tools = self._available(
+                await db_client.get_tools_by_uuids(tool_uuids, organization_id)
+            )
 
             for tool in tools:
                 if tool.category == ToolCategory.CALCULATOR.value:

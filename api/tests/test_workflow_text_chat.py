@@ -433,6 +433,7 @@ async def test_text_chat_pre_call_fetch_hydrates_initial_context_once(
                 "mps_correlation_id": "fetched-correlation-id",
             },
             outcome="completed",
+            unavailable_tools=["get_weather"],
         )
     )
     llm_responses = [
@@ -525,6 +526,8 @@ async def test_text_chat_pre_call_fetch_hydrates_initial_context_once(
         },
         "mps_correlation_id": "run-correlation-id",
     }
+    # Kept past the only fetch: the later turn's engine leaves them out too.
+    assert workflow_run.gathered_context["unavailable_tools"] == ["get_weather"]
 
 
 @pytest.mark.asyncio

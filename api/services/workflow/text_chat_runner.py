@@ -573,6 +573,7 @@ async def execute_text_chat_pending_turn(
         "current_node_id"
     ) is None and not any(turn.get("status") == "completed" for turn in turns[:-1])
     start_node = workflow_graph.nodes.get(workflow_graph.start_node_id)
+    unavailable_tools: list[str] = []
     if (
         is_initial_node_opening
         and start_node
@@ -587,6 +588,7 @@ async def execute_text_chat_pending_turn(
             workflow_run_id=workflow_run_id,
             organization_id=workflow.organization_id,
         )
+        unavailable_tools = fetched.unavailable_tools
         if fetched.initial_context:
             initial_context = merge_external_initial_context(
                 initial_context, fetched.initial_context
@@ -704,6 +706,9 @@ async def execute_text_chat_pending_turn(
         run_transition_variable_extraction_in_background=False,
     )
     engine._gathered_context = dict(base_checkpoint["gathered_context"])
+    if unavailable_tools:
+        # Kept with the checkpoint, so later turns leave them out too.
+        engine.record_context({"unavailable_tools": unavailable_tools})
     capture_processor = _TextChatCaptureProcessor(
         response_window, context, engine, on_event=on_event
     )

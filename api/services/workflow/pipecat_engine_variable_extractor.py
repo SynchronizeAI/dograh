@@ -22,7 +22,6 @@ ENGINE_OWNED_CONTEXT_KEYS = frozenset(
         "call_disposition",
         "mapped_call_disposition",
         "call_status",
-        "ended_by",
         "call_tags",
         "answer_supervisor",
         "opening_notice",

@@ -313,7 +313,7 @@ async def test_a_goodbye_generated_for_a_wordless_end_can_be_answered(wrapped):
 
 
 @pytest.mark.asyncio
-async def test_thanks_after_the_goodbye_then_silence_ends_the_call(wrapped):
+async def test_thanks_after_the_goodbye_then_silence_is_end_call(wrapped):
     call = Call(
         [end_call("좋은 하루 보내세요."), end_call("네, 들어가세요.")], wrapped=wrapped
     )
@@ -321,24 +321,22 @@ async def test_thanks_after_the_goodbye_then_silence_ends_the_call(wrapped):
 
     assert "네, 들어가세요." in "".join(call.said)
     assert context["call_status"] == EndTaskReason.END_CALL.value
-    assert context["ended_by"] == "ai"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("words", ["네, 말씀하세요.", None])
-async def test_no_answer_ends_after_the_idle_setting_without_a_reminder(wrapped, words):
+async def test_no_answer_to_the_goodbye_is_end_call_without_a_reminder(wrapped, words):
     goodbye = [MockLLMService.create_text_chunks("좋은 하루 보내세요.")]
     call = Call([end_call(words), *([] if words else goodbye)], wrapped=wrapped)
     context = await call.run()
 
     assert context["call_status"] == EndTaskReason.END_CALL.value
-    assert context["ended_by"] == "ai"
     assert "".join(call.said) == (words or "좋은 하루 보내세요.")
     assert call.ended_at - call.stopped_at >= IDLE * 0.9
 
 
 @pytest.mark.asyncio
-async def test_an_open_background_question_does_not_hold_a_wished_end():
+async def test_an_open_background_question_does_not_hold_end_call():
     call = Call([end_call()])
 
     async def person(call):
@@ -347,11 +345,11 @@ async def test_an_open_background_question_does_not_hold_a_wished_end():
 
     context = await call.run(person)
 
-    assert context["ended_by"] == "ai"
+    assert context["call_status"] == EndTaskReason.END_CALL.value
 
 
 @pytest.mark.asyncio
-async def test_a_hang_up_by_the_far_side_is_reported_as_theirs():
+async def test_a_hang_up_after_the_goodbye_is_user_hangup():
     call = Call([end_call()], idle=30)
 
     async def person(call):
@@ -363,11 +361,10 @@ async def test_a_hang_up_by_the_far_side_is_reported_as_theirs():
     context = await call.run(person)
 
     assert context["call_status"] == EndTaskReason.USER_HANGUP.value
-    assert context["ended_by"] == "far_side"
 
 
 @pytest.mark.asyncio
-async def test_after_a_refusal_nothing_more_is_heard(wrapped):
+async def test_a_refusal_hears_nothing_more_and_is_end_call(wrapped):
     call = Call(
         [end_call(None), MockLLMService.create_text_chunks("통화를 마칠게요.")],
         wrapped=wrapped,
@@ -379,4 +376,3 @@ async def test_after_a_refusal_nothing_more_is_heard(wrapped):
     assert call.heard == []
     assert call.model.get_current_step() == 2
     assert context["call_status"] == EndTaskReason.END_CALL.value
-    assert context["ended_by"] == "ai"

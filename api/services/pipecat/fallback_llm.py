@@ -344,8 +344,13 @@ class FallbackLLMProcessor(LLMService):
         ) or isinstance(frame, AssistantImageRawFrame):
             self._choose(attempt)
         if isinstance(frame, MetricsFrame):
-            if any(isinstance(data, TTFATMetricsData) for data in frame.data):
-                self._choose(attempt)
+            if asyncio.current_task() is attempt.task and any(
+                isinstance(data, TTFATMetricsData) for data in frame.data
+            ):
+                # A model starting on its answer, a tool call included, is not
+                # slow. It has answered once something is said or a tool runs.
+                attempt.first_output = time.monotonic() - race.started
+                race.changed.set()
             # Include the backup's wait, but exclude speculative lead time once
             # the turn is committed. Non-speculative races keep their origin.
             metrics_started = (
@@ -387,7 +392,7 @@ class FallbackLLMProcessor(LLMService):
             or asyncio.current_task() is not attempt.task
         ):
             return
-        attempt.first_output = time.monotonic() - race.started
+        attempt.first_output = attempt.first_output or time.monotonic() - race.started
         race.winner = attempt
         if attempt.deadline:
             attempt.deadline.reschedule(None)
@@ -543,6 +548,7 @@ class FallbackLLMProcessor(LLMService):
                     and slow_index not in launched
                     and not primary.done
                     and primary.error is None
+                    and primary.first_output is None
                     and self._fallback_after_secs is not None
                     and race.hedge_started is not None
                 ):

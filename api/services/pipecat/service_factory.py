@@ -118,6 +118,11 @@ from pipecat.services.minimax.tts import MiniMaxTTSService, MiniMaxTTSSettings
 from pipecat.services.openai._constants import OPENAI_SAMPLE_RATE
 from pipecat.services.openai.base_llm import OpenAILLMSettings
 from pipecat.services.openai.llm import OpenAILLMService as BaseOpenAILLMService
+from pipecat.services.openai.responses.llm import (
+    OpenAIResponsesLLMService,
+    OpenAIResponsesLLMSettings,
+    OpenAIResponsesReasoningConfig,
+)
 from pipecat.services.openai.stt import (
     OpenAISTTService,
     OpenAISTTSettings,
@@ -392,10 +397,9 @@ def stt_uses_eager_end_of_turn(user_config, turn_stop_strategy=None) -> bool:
     )
 
 
-class DograhAnthropicLLMService(AnthropicSpokenToolCallMixin, AnthropicLLMService):
-    """Anthropic reports input tokens net of the prompt cache. Dograh's usage
-    consumers read cached tokens as part of prompt_tokens, as OpenAI and Gemini
-    report them, so the cached tokens are added back."""
+class PromptCacheWarmMixin:
+    """One background request per prompt and tool set, so the first turn reads
+    them from the cache."""
 
     def __init__(self, *, enable_prompt_cache_warmup=False, **kwargs):
         self.enable_prompt_cache_warmup = enable_prompt_cache_warmup
@@ -407,12 +411,7 @@ class DograhAnthropicLLMService(AnthropicSpokenToolCallMixin, AnthropicLLMServic
         key = repr((self._settings.model, self._settings.system_instruction, tools))
         if key in self._cache_warms:
             return
-        warm_context = LLMContext([{"role": "user", "content": "."}], context.tools)
-        self._cache_warms[key] = asyncio.create_task(self._warm_cache(warm_context))
-
-    async def _warm_cache(self, context):
-        with logger.catch(message="Anthropic prompt cache warmup failed"):
-            await self.run_inference(context, max_tokens=1)
+        self._cache_warms[key] = asyncio.create_task(self._warm_cache(context.tools))
 
     async def process_frame(self, frame, direction):
         if (
@@ -422,6 +421,19 @@ class DograhAnthropicLLMService(AnthropicSpokenToolCallMixin, AnthropicLLMServic
             for task in self._cache_warms.values():
                 task.cancel()
         await super().process_frame(frame, direction)
+
+
+class DograhAnthropicLLMService(
+    PromptCacheWarmMixin, AnthropicSpokenToolCallMixin, AnthropicLLMService
+):
+    """Anthropic reports input tokens net of the prompt cache. Dograh's usage
+    consumers read cached tokens as part of prompt_tokens, as OpenAI and Gemini
+    report them, so the cached tokens are added back."""
+
+    async def _warm_cache(self, tools):
+        context = LLMContext([{"role": "user", "content": "."}], tools)
+        with logger.catch(message="Anthropic prompt cache warmup failed"):
+            await self.run_inference(context, max_tokens=1)
 
     async def start_llm_usage_metrics(self, tokens: LLMTokenUsage):
         tokens.prompt_tokens = tokens.total_tokens - tokens.completion_tokens
@@ -454,6 +466,42 @@ class MiniMaxLLMService(OpenAISpokenToolCallMixin, BaseMiniMaxLLMService):
 
 class OpenAILLMService(OpenAISpokenToolCallMixin, BaseOpenAILLMService):
     """OpenAI streaming service with spoken-tool recovery."""
+
+
+class DograhOpenAIResponsesLLMService(PromptCacheWarmMixin, OpenAIResponsesLLMService):
+    _sent_instruction = None
+
+    async def _warm_cache(self, tools):
+        with logger.catch(message="OpenAI prompt cache warmup failed"):
+            invocation = await self.get_llm_adapter().get_llm_invocation_params(
+                LLMContext([], tools),
+                system_instruction=self._settings.system_instruction,
+            )
+            params = self._build_response_params(invocation) | {"stream": False}
+            options = {"prompt_cache_options": {"prewarm": True}}
+            response = await self._client.responses.create(**params, extra_body=options)
+            if response.usage:
+                await self._report_inference_usage(self._token_usage(response.usage))
+
+    def _build_response_params(self, invocation_params):
+        params = super()._build_response_params(invocation_params)
+        # Left out, Responses makes a schema strict and optional arguments required.
+        for tool in params.get("tools", []):
+            tool["strict"] = bool(tool.get("strict"))
+        # The prompt goes first in the input, where OpenAI caches it for every
+        # model and where the prewarm puts it. From gpt-6.2 on, `instructions`
+        # is placed after the input and left uncached.
+        if instruction := params.pop("instructions", None):
+            prompt = {"role": "developer", "content": instruction}
+            params["input"] = [prompt, *params["input"]]
+        return params
+
+    def _apply_previous_response_optimization(self, params, full_input):
+        # A continued response keeps the prompt it started with.
+        if self._settings.system_instruction != self._sent_instruction:
+            self._clear_previous_response_state()
+            self._sent_instruction = self._settings.system_instruction
+        return super()._apply_previous_response_optimization(params, full_input)
 
 
 class OpenRouterLLMService(OpenAISpokenToolCallMixin, BaseOpenRouterLLMService):
@@ -766,10 +814,19 @@ async def apply_stt_keyterms(
             await service._send_update_configuration(keyterms_prompt=terms)
         elif isinstance(service, SonioxSTTService):
             existing = service._settings.context
-            base = existing if isinstance(existing, SonioxContextObject) else SonioxContextObject()
+            base = (
+                existing
+                if isinstance(existing, SonioxContextObject)
+                else SonioxContextObject()
+            )
             pairs = general or {}
-            general_items = [SonioxContextGeneralItem(key=k, value=v) for k, v in pairs.items()]
-            updates = {"terms": keyterms or base.terms, "general": general_items or base.general}
+            general_items = [
+                SonioxContextGeneralItem(key=k, value=v) for k, v in pairs.items()
+            ]
+            updates = {
+                "terms": keyterms or base.terms,
+                "general": general_items or base.general,
+            }
             context = base.model_copy(update=updates)
             await service.queue_frame(
                 STTUpdateSettingsFrame(delta=SonioxSTTSettings(context=context))
@@ -1719,6 +1776,7 @@ def create_llm_service_from_provider(
     reasoning_effort: str | None = None,
     usage_context: str | None = None,
     enable_prompt_cache_warmup: bool = False,
+    use_responses_api: bool = False,
 ):
     """Create an LLM service from explicit provider/model/api_key.
 
@@ -1777,6 +1835,24 @@ def create_llm_service_from_provider(
             if provider == ServiceProviders.OPENAI.value and is_official_openai_endpoint
             else {}
         )
+        if use_responses_api:
+            # No temperature: a reasoning model may refuse it. Without an effort
+            # Pipecat sends the model's lowest.
+            settings = OpenAIResponsesLLMSettings(model=model)
+            if reasoning_effort:
+                settings.reasoning = OpenAIResponsesReasoningConfig(
+                    effort=reasoning_effort
+                )
+            if base_url:
+                kwargs["ws_url"] = base_url.rstrip("/").replace("http", "ws", 1)
+                kwargs["ws_url"] += "/responses"
+            return DograhOpenAIResponsesLLMService(
+                enable_prompt_cache_warmup=enable_prompt_cache_warmup,
+                enable_direct_mode=enable_direct_mode,
+                api_key=api_key,
+                settings=settings,
+                **kwargs,
+            )
         if "gpt-5" in model:
             return OpenAILLMService(
                 enable_direct_mode=enable_direct_mode,
@@ -2302,6 +2378,9 @@ def _create_single_llm_service(
     ):
         kwargs["base_url"] = user_config.llm.base_url
         kwargs["reasoning_effort"] = getattr(user_config.llm, "reasoning_effort", None)
+        kwargs["use_responses_api"] = getattr(
+            user_config.llm, "use_responses_api", False
+        )
     elif provider == ServiceProviders.OPENROUTER.value:
         kwargs["base_url"] = user_config.llm.base_url
         kwargs["provider_order"] = getattr(user_config.llm, "provider_order", None)

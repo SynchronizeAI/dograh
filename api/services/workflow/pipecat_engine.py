@@ -224,11 +224,13 @@ class PipecatEngine:
         self._shutdown_task: asyncio.Task | None = None
         self._terminal_closing_cancelled = asyncio.Event()
         self._terminal_closing_speech: SpeechPlayback | None = None
-        self._closing_pending = self._terminal_generation_pending = False
+        self._closing_pending = False
         # The node left by an end the other side can still take back by speaking,
-        # and whether their words have arrived since the model was last asked.
+        # whether their words have arrived since the model was last asked, and
+        # the closing they have already been played.
         self._end_wished_from: Node | None = None
         self._unanswered_words = False
+        self._closing_said: SpeechPlayback | None = None
         self._initial_agent_startup: asyncio.Task[bool] | None = None
         self._gathered_context: dict = {}
         self._response_timeout_task: Optional[asyncio.Task] = None
@@ -520,13 +522,12 @@ class PipecatEngine:
                         transitioned = False
                         speech_queued = False
                     else:
-                        # An end is a wish unless its node says it ends at once,
+                        # An end is a wish, unless its node hears nothing more
                         # or the call listens for no silence (a text chat).
                         target = agent.workflow.nodes[transition_to_node]
-                        wish = (
-                            target.is_end
-                            and not target.ends_at_once
-                            and self.call_monitor.user_idle_timeout > 0
+                        at_once = target.is_end and (
+                            target.ends_at_once
+                            or self.call_monitor.user_idle_timeout <= 0
                         )
                         # Queue transition speech/audio before switching nodes
                         speech_type = transition_speech_type or "text"
@@ -542,7 +543,7 @@ class PipecatEngine:
                             speech = await self.queue_speech(
                                 recording_pk=int(transition_speech_recording_id),
                                 append_to_context=True,
-                                mute_user=not wish,
+                                mute_user=at_once,
                             )
                             speech_queued = speech.outcome not in (
                                 PlaybackOutcome.FAILED,
@@ -553,11 +554,12 @@ class PipecatEngine:
                             speech_queued = await self.queue_text_message(
                                 transition_speech,
                                 append_to_context=True,
-                                mute_user=not wish,
+                                mute_user=at_once,
                             )
 
-                        if wish:
+                        if target.is_end:
                             self._end_wished_from = source_node
+                            self._mute_pipeline = at_once
                         # Set context for the new node, so that when the function call result
                         # frame is received by LLMContextAggregator and an LLM generation
                         # is done, we have updated context and functions
@@ -584,65 +586,66 @@ class PipecatEngine:
                     return
 
                 next_node = agent.workflow.nodes[transition_to_node]
-                is_end_node = next_node.is_end and not wish
+                closing = None
                 goodbye_due = False
-                if wish:
-                    goodbye_due = bool(
-                        not speech_queued
-                        and self.speech_playback.latest_response(agent.llm) is None
-                        and (next_node.prompt or "").strip()
+                if next_node.is_end:
+                    words = self.speech_playback.latest_response(agent.llm)
+                    said = self._closing_said
+                    # A refusal node says its own sentence whatever else was
+                    # said; otherwise one closing is enough.
+                    goodbye_due = bool((next_node.prompt or "").strip()) and (
+                        next_node.ends_at_once
+                        or not (
+                            words
+                            or (speech_queued and not at_once)
+                            or (said and said.outcome is PlaybackOutcome.PLAYED)
+                        )
                     )
                     if self._unanswered_words:
                         await self._take_back_end()
-                if is_end_node:
-                    # Speech in the response that called this is already the closing.
-                    spoken = self.speech_playback.latest_response(agent.llm)
-                    self._mark_call_closing()
-                    self._mute_pipeline = True
-                    self._terminal_closing_speech = spoken
+                    closing = words
+                    if at_once and goodbye_due:
+                        closing = self.speech_playback.expect_response(
+                            source=agent.llm,
+                            mute_user=True,
+                            timeout=CLOSING_PLAYBACK_TIMEOUT_SECONDS,
+                        )
 
                 async def on_context_updated() -> None:
                     """Finish an end node after its response reaches the caller."""
-                    if wish and not run_llm:
+                    if at_once:
+                        if closing:
+                            await closing.wait()
+                        if self.agent_can_act(agent):
+                            failed = closing and closing.outcome in (
+                                PlaybackOutcome.FAILED,
+                                PlaybackOutcome.TIMED_OUT,
+                            )
+                            reason = EndTaskReason.END_CALL
+                            if not closing or (
+                                failed and goodbye_due and self._closing_message
+                            ):
+                                # The configured closing line, if there is one.
+                                self._mark_call_closing()
+                            elif failed:
+                                reason = EndTaskReason.PIPELINE_ERROR
+                            await self.end_call_with_reason(reason.value)
+                    elif next_node.is_end and not run_llm:
                         # This transition owes no speech: listen for silence.
                         self.call_monitor.cancel()
                         self.call_monitor.resume()
-                    if is_end_node:
-                        has_prompt = bool(next_node.prompt and next_node.prompt.strip())
-                        if spoken is None and has_prompt:
-                            speech = self.speech_playback.expect_response(
-                                source=agent.llm,
-                                mute_user=True,
-                                timeout=CLOSING_PLAYBACK_TIMEOUT_SECONDS,
-                            )
-                            self._terminal_closing_speech = speech
-                            self._terminal_generation_pending = True
-                            try:
-                                await agent.run_llm(self.context)
-                                await speech.wait()
-                            except Exception:
-                                logger.exception("End-node closing generation failed")
-                            finally:
-                                self._terminal_generation_pending = False
-                            if speech.outcome is not PlaybackOutcome.PLAYED:
-                                self._terminal_closing_speech = None
-                        if self.agent_can_act(agent):
-                            await self.end_call_with_reason(
-                                EndTaskReason.END_CALL.value
-                            )
 
                 result = {"status": "done"}
-                if wish:
+                if next_node.is_end and not at_once:
                     result["call"] = "open; ends if the other side says nothing more"
 
                 # A wish already taken back has words to answer: ask the model,
                 # which also writes what was held while this tool ran.
                 run_llm = (
                     (goodbye_due or not self.end_wished)
-                    if wish
+                    if next_node.is_end
                     else False
-                    if is_end_node
-                    or (speech_queued and not next_node.respond_immediately)
+                    if speech_queued and not next_node.respond_immediately
                     else None
                 )
 
@@ -1684,7 +1687,12 @@ class PipecatEngine:
 
     async def _take_back_end(self) -> None:
         """The other side spoke after the wish to end: the talk goes on."""
+        if self._mute_pipeline:
+            return
         async with self._node_transition_lock:
+            self._closing_said = self.speech_playback.latest_response(
+                self.active_agent.llm
+            )
             source, self._end_wished_from = self._end_wished_from, None
             if source and self._shutdown_task is None:
                 await self.set_node(source.id)
@@ -2486,7 +2494,7 @@ class PipecatEngine:
         coordinator = self._transfer_coordinator
         if not self.agent_can_act(runtime):
             return False
-        if self._closing_pending and not self._terminal_generation_pending:
+        if self._closing_pending:
             return False
         return not self.transfer_in_progress or coordinator.phase is TransferPhase.OPENING
 

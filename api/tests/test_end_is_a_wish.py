@@ -364,15 +364,62 @@ async def test_a_hang_up_after_the_goodbye_is_user_hangup():
 
 
 @pytest.mark.asyncio
-async def test_a_refusal_hears_nothing_more_and_is_end_call(wrapped):
+@pytest.mark.parametrize("words", [None, "네, 알겠어요."])
+async def test_a_refusal_says_its_own_sentence_hears_nothing_and_is_end_call(
+    wrapped, words
+):
+    sentence = "이 전화에서는 녹음을 끌 수 없어 지금 통화를 마칠게요."
     call = Call(
-        [end_call(None), MockLLMService.create_text_chunks("통화를 마칠게요.")],
+        [end_call(words), MockLLMService.create_text_chunks(sentence)],
         wrapped=wrapped,
         refusal=True,
         idle=30,
     )
-    context = await call.run(speaks("잠깐만 더 얘기할게요", over_the_goodbye))
 
+    async def person(call):
+        await call.until(lambda: sentence[:5] in "".join(call.said) and call.speaking)
+        await call.hears("잠깐만 더 얘기할게요")
+
+    context = await call.run(person)
+
+    assert "".join(call.said) == (words or "") + sentence
     assert call.heard == []
     assert call.model.get_current_step() == 2
+    assert context["call_status"] == EndTaskReason.END_CALL.value
+
+
+@pytest.mark.asyncio
+async def test_a_second_wordless_end_says_no_second_goodbye(wrapped):
+    call = Call(
+        [
+            end_call(None),
+            MockLLMService.create_text_chunks("좋은 하루 보내세요."),
+            end_call(None),
+        ],
+        wrapped=wrapped,
+    )
+    context = await call.run(speaks("네, 감사합니다", after_the_goodbye))
+
+    assert call.heard == ["네, 감사합니다"]
+    assert "".join(call.said) == "좋은 하루 보내세요."
+    assert call.model.get_current_step() == 3
+    assert context["call_status"] == EndTaskReason.END_CALL.value
+    # It waits like every end.
+    assert call.ended_at - call.stopped_at >= IDLE * 0.9
+
+
+@pytest.mark.asyncio
+async def test_a_goodbye_cut_off_is_said_again_for_a_wordless_end(wrapped):
+    call = Call(
+        [
+            end_call(None),
+            MockLLMService.create_text_chunks("좋은 하루 보내세요."),
+            end_call(None),
+            MockLLMService.create_text_chunks("들어가세요."),
+        ],
+        wrapped=wrapped,
+    )
+    context = await call.run(speaks("아직 말할 게 있어요", over_the_goodbye))
+
+    assert "들어가세요." in "".join(call.said)
     assert context["call_status"] == EndTaskReason.END_CALL.value

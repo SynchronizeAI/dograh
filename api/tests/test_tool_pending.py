@@ -311,7 +311,11 @@ async def test_a_call_that_ends_says_nothing_of_an_open_request(ask, server):
         server.responses.put_nowait(response)
     await _until(lambda: server.responses.empty())
 
-    assert await _aggregate(ask) == 0
+    # The one generation is the goodbye the wordless end asks for.
+    assert [f.run_llm for f in _results(ask) if f.function_name == "ask"] == [
+        False
+    ] * 3
+    assert await _aggregate(ask) == 1
     await ask.engine.active_agent.cancel_tools()
 
 

@@ -392,24 +392,73 @@ async def test_a_refusal_says_its_own_sentence_hears_nothing_and_is_end_call(
     assert context["call_status"] == EndTaskReason.END_CALL.value
 
 
+GOODBYE = "좋은 하루 보내세요."
+NOTHING = MockLLMService.create_text_chunks("")
+
+
 @pytest.mark.asyncio
-async def test_a_second_wordless_end_says_no_second_goodbye(wrapped):
+@pytest.mark.parametrize("closed_before", [False, True])
+async def test_a_wordless_end_answered_with_nothing_waits_and_ends_once(
+    wrapped, closed_before
+):
+    first = [end_call(None), MockLLMService.create_text_chunks(GOODBYE)]
+    steps = [*(first if closed_before else []), end_call(None), NOTHING]
+    call = Call(steps, wrapped=wrapped)
+    reminders = AsyncMock(wraps=call.engine.end_call_with_reason)
+    call.engine.end_call_with_reason = reminders
+    person = speaks("네, 감사합니다", after_the_goodbye) if closed_before else None
+    started = time.monotonic()
+    context = await call.run(person)
+
+    assert call.model.get_current_step() == len(steps)
+    assert "".join(call.said) == (GOODBYE if closed_before else "")
+    assert context["call_status"] == EndTaskReason.END_CALL.value
+    assert reminders.await_count == 1
+    assert call.ended_at - max(call.stopped_at, started) >= IDLE * 0.9
+
+
+@pytest.mark.asyncio
+async def test_a_closing_asked_for_is_played_once_then_the_call_ends(wrapped):
+    call = Call(
+        [end_call(None), MockLLMService.create_text_chunks(GOODBYE)], wrapped=wrapped
+    )
+    context = await call.run()
+
+    assert "".join(call.said) == GOODBYE
+    assert call.model.get_current_step() == 2
+    assert context["call_status"] == EndTaskReason.END_CALL.value
+
+
+@pytest.mark.asyncio
+async def test_words_beside_an_earlier_end_do_not_stand_for_a_later_goodbye(wrapped):
     call = Call(
         [
+            end_call("메모해 둘게요."),
+            MockLLMService.create_text_chunks(ANSWER),
+            MockLLMService.create_text_chunks("네, 그렇게 할게요."),
             end_call(None),
-            MockLLMService.create_text_chunks("좋은 하루 보내세요."),
-            end_call(None),
+            MockLLMService.create_text_chunks(GOODBYE),
         ],
         wrapped=wrapped,
     )
-    context = await call.run(speaks("네, 감사합니다", after_the_goodbye))
 
-    assert call.heard == ["네, 감사합니다"]
-    assert "".join(call.said) == "좋은 하루 보내세요."
-    assert call.model.get_current_step() == 3
+    async def person(call):
+        for words, after in (
+            ("나도 할 말 있어요", "메모"),
+            ("하나 더 있어요", ANSWER[-4:]),
+            ("이제 다 됐어요", "할게요."),
+        ):
+            await call.until(
+                lambda: after in "".join(call.said) and not call.speaking
+            )
+            await asyncio.sleep(0.2)
+            await call.hears(words)
+
+    context = await call.run(person)
+
+    assert "".join(call.said).endswith(GOODBYE)
+    assert call.model.get_current_step() == 5
     assert context["call_status"] == EndTaskReason.END_CALL.value
-    # It waits like every end.
-    assert call.ended_at - call.stopped_at >= IDLE * 0.9
 
 
 @pytest.mark.asyncio

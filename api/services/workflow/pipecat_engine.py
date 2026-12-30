@@ -230,7 +230,6 @@ class PipecatEngine:
         # the closing they have already been played.
         self._end_wished_from: Node | None = None
         self._unanswered_words = False
-        self._closing_said: SpeechPlayback | None = None
         self._initial_agent_startup: asyncio.Task[bool] | None = None
         self._gathered_context: dict = {}
         self._response_timeout_task: Optional[asyncio.Task] = None
@@ -543,7 +542,7 @@ class PipecatEngine:
                             speech = await self.queue_speech(
                                 recording_pk=int(transition_speech_recording_id),
                                 append_to_context=True,
-                                mute_user=at_once,
+                                mute_user=at_once or not target.is_end,
                             )
                             speech_queued = speech.outcome not in (
                                 PlaybackOutcome.FAILED,
@@ -554,7 +553,7 @@ class PipecatEngine:
                             speech_queued = await self.queue_text_message(
                                 transition_speech,
                                 append_to_context=True,
-                                mute_user=at_once,
+                                mute_user=at_once or not target.is_end,
                             )
 
                         if target.is_end:
@@ -590,24 +589,20 @@ class PipecatEngine:
                 goodbye_due = False
                 if next_node.is_end:
                     words = self.speech_playback.latest_response(agent.llm)
-                    said = self._closing_said
-                    # A refusal node says its own sentence whatever else was
-                    # said; otherwise one closing is enough.
+                    # A wordless end asks the model, which has the talk so far
+                    # and says a goodbye or nothing. A refusal node always
+                    # says its own sentence.
                     goodbye_due = bool((next_node.prompt or "").strip()) and (
                         next_node.ends_at_once
-                        or not (
-                            words
-                            or (speech_queued and not at_once)
-                            or (said and said.outcome is PlaybackOutcome.PLAYED)
-                        )
+                        or not (words or (speech_queued and not at_once))
                     )
                     if self._unanswered_words:
                         await self._take_back_end()
                     closing = words
-                    if at_once and goodbye_due:
+                    if goodbye_due and self.end_wished:
                         closing = self.speech_playback.expect_response(
                             source=agent.llm,
-                            mute_user=True,
+                            mute_user=at_once,
                             timeout=CLOSING_PLAYBACK_TIMEOUT_SECONDS,
                         )
 
@@ -630,10 +625,20 @@ class PipecatEngine:
                             elif failed:
                                 reason = EndTaskReason.PIPELINE_ERROR
                             await self.end_call_with_reason(reason.value)
-                    elif next_node.is_end and not run_llm:
-                        # This transition owes no speech: listen for silence.
-                        self.call_monitor.cancel()
-                        self.call_monitor.resume()
+                    elif next_node.is_end:
+                        silent = not run_llm
+                        if goodbye_due and closing:
+                            await closing.wait()
+                            # The model was asked and answered with nothing.
+                            silent = (
+                                self.end_wished
+                                and closing.outcome is PlaybackOutcome.FAILED
+                                and not self.speech_playback.latest_response(agent.llm)
+                            )
+                        if silent:
+                            # No speech is coming: listen for silence.
+                            self.call_monitor.cancel()
+                            self.call_monitor.resume()
 
                 result = {"status": "done"}
                 if next_node.is_end and not at_once:
@@ -1690,9 +1695,6 @@ class PipecatEngine:
         if self._mute_pipeline:
             return
         async with self._node_transition_lock:
-            self._closing_said = self.speech_playback.latest_response(
-                self.active_agent.llm
-            )
             source, self._end_wished_from = self._end_wished_from, None
             if source and self._shutdown_task is None:
                 await self.set_node(source.id)

@@ -292,7 +292,7 @@ async def response(request):
             await harness.engine._response_timeout_task
 
 
-@pytest.mark.parametrize("mode", ["error", "empty", "stalled", "before_start"])
+@pytest.mark.parametrize("mode", ["error", "stalled", "before_start"])
 @pytest.mark.parametrize("response", [True, False], indirect=True)
 async def test_silent_response_ends_call_without_any_bot_event(response, mode):
     response.llm.mode = mode
@@ -300,6 +300,23 @@ async def test_silent_response_ends_call_without_any_bot_event(response, mode):
     await response.assert_aborted()
     assert not response.output.events
     assert not response.idle.is_set()
+
+
+@pytest.mark.parametrize("response", [True, False], indirect=True)
+async def test_a_completed_empty_response_listens_for_the_caller(response):
+    response.llm.mode = "empty"
+    await response.request()
+    await asyncio.wait_for(response.idle.wait(), 2)
+    await asyncio.sleep(response.monitor.response_timeout + 0.05)
+    assert not response.engine.is_call_disposed()
+    assert not response.monitor.pending_response
+
+
+async def test_an_empty_response_is_bounded_where_no_silence_is_timed(response):
+    response.monitor.user_idle_timeout = 0
+    response.llm.mode = "empty"
+    await response.request()
+    await response.assert_aborted()
 
 
 async def test_failed_tts_ends_call_without_bot_events(response):
@@ -367,7 +384,7 @@ async def test_response_stalling_after_partial_audio_is_bounded(response):
 
 async def test_silent_retries_cannot_keep_resetting_the_response_budget(response):
     response.engine.call_monitor.response_timeout = 0.25
-    response.llm.mode = "empty"
+    response.llm.mode = "error"
     await response.request()
     for _ in range(3):
         await asyncio.sleep(0.06)
@@ -591,7 +608,7 @@ async def test_tool_wait_and_followup_remain_bounded(response, continuation, pre
     ]
     await response.request()
     await asyncio.wait_for(tool_started.wait(), 1)
-    if continuation == "audio":
+    if continuation != "stuck_tool":
         await asyncio.wait_for(response.idle.wait(), 2)
         assert not response.engine.is_call_disposed()
     else:

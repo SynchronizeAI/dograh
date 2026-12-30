@@ -611,9 +611,10 @@ class CallMonitorProcessor(FrameProcessor):
             watch.latest_scope in watch.audible_scopes
             and watch.latest_scope in watch.finished_scopes
         )
-        # While the AI wishes to end, nothing to say is an answer too: a
-        # generation that completed empty, or a tool that asked for none.
-        if not answered and self._end_wished():
+        # Nothing to say is an answer too: a generation that completed empty,
+        # or a tool that asked for none. The silence wait then ends the call if
+        # it has to; without one, only the response deadline can.
+        if not answered and self.user_idle_timeout > 0:
             answered = (
                 not self._playbacks
                 if watch.latest_scope is None

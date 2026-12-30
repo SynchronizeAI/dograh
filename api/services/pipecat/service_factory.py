@@ -118,6 +118,11 @@ from pipecat.services.minimax.tts import MiniMaxTTSService, MiniMaxTTSSettings
 from pipecat.services.openai._constants import OPENAI_SAMPLE_RATE
 from pipecat.services.openai.base_llm import OpenAILLMSettings
 from pipecat.services.openai.llm import OpenAILLMService as BaseOpenAILLMService
+from pipecat.services.openai.responses.llm import (
+    OpenAIResponsesLLMService,
+    OpenAIResponsesLLMSettings,
+    OpenAIResponsesReasoningConfig,
+)
 from pipecat.services.openai.stt import (
     OpenAISTTService,
     OpenAISTTSettings,
@@ -454,6 +459,15 @@ class MiniMaxLLMService(OpenAISpokenToolCallMixin, BaseMiniMaxLLMService):
 
 class OpenAILLMService(OpenAISpokenToolCallMixin, BaseOpenAILLMService):
     """OpenAI streaming service with spoken-tool recovery."""
+
+
+class DograhOpenAIResponsesLLMService(OpenAIResponsesLLMService):
+    def _build_response_params(self, invocation_params):
+        params = super()._build_response_params(invocation_params)
+        # Left out, Responses makes a schema strict and optional arguments required.
+        for tool in params.get("tools", []):
+            tool["strict"] = bool(tool.get("strict"))
+        return params
 
 
 class OpenRouterLLMService(OpenAISpokenToolCallMixin, BaseOpenRouterLLMService):
@@ -1719,6 +1733,7 @@ def create_llm_service_from_provider(
     reasoning_effort: str | None = None,
     usage_context: str | None = None,
     enable_prompt_cache_warmup: bool = False,
+    use_responses_api: bool = False,
 ):
     """Create an LLM service from explicit provider/model/api_key.
 
@@ -1777,6 +1792,23 @@ def create_llm_service_from_provider(
             if provider == ServiceProviders.OPENAI.value and is_official_openai_endpoint
             else {}
         )
+        if use_responses_api:
+            # No temperature: a reasoning model may refuse it. Without an effort
+            # Pipecat sends the model's lowest.
+            settings = OpenAIResponsesLLMSettings(model=model)
+            if reasoning_effort:
+                settings.reasoning = OpenAIResponsesReasoningConfig(
+                    effort=reasoning_effort
+                )
+            if base_url:
+                kwargs["ws_url"] = base_url.rstrip("/").replace("http", "ws", 1)
+                kwargs["ws_url"] += "/responses"
+            return DograhOpenAIResponsesLLMService(
+                enable_direct_mode=enable_direct_mode,
+                api_key=api_key,
+                settings=settings,
+                **kwargs,
+            )
         if "gpt-5" in model:
             return OpenAILLMService(
                 enable_direct_mode=enable_direct_mode,
@@ -2302,6 +2334,7 @@ def _create_single_llm_service(
     ):
         kwargs["base_url"] = user_config.llm.base_url
         kwargs["reasoning_effort"] = getattr(user_config.llm, "reasoning_effort", None)
+        kwargs["use_responses_api"] = getattr(user_config.llm, "use_responses_api", False)
     elif provider == ServiceProviders.OPENROUTER.value:
         kwargs["base_url"] = user_config.llm.base_url
         kwargs["provider_order"] = getattr(user_config.llm, "provider_order", None)

@@ -262,3 +262,29 @@ async def test_the_prompt_is_prewarmed_once_when_configured():
     assert request["extra_body"] == {"prompt_cache_options": {"prewarm": True}}
     assert request["input"] == [{"role": "developer", "content": "Answer the phone."}]
     assert request["tools"][0]["name"] == "look_up" and request["stream"] is False
+
+    # A real turn opens with the same prompt, so it can read what was prewarmed.
+    adapter = service.get_llm_adapter()
+    turn = service._build_response_params(
+        await adapter.get_llm_invocation_params(
+            context, system_instruction="Answer the phone."
+        )
+    )
+    assert turn["input"][0] == request["input"][0] and "instructions" not in turn
+    assert turn["tools"] == request["tools"]
+
+
+@pytest.mark.asyncio
+async def test_a_changed_prompt_is_sent_again_in_full():
+    service = _service(use_responses_api=True)
+    first = [{"role": "user", "content": "hi"}]
+    for prompt, continued in (("A", False), ("A", True), ("B", False)):
+        service._settings.system_instruction = prompt
+        full_input = first + [{"role": "user", "content": "more"}] * continued
+        if prompt == "B":
+            full_input = first * 3
+        params = service._apply_previous_response_optimization(
+            {"input": full_input}, full_input
+        )
+        assert ("previous_response_id" in params) is continued
+        service._store_previous_response_state("r", first, [])

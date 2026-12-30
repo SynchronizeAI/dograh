@@ -469,6 +469,8 @@ class OpenAILLMService(OpenAISpokenToolCallMixin, BaseOpenAILLMService):
 
 
 class DograhOpenAIResponsesLLMService(PromptCacheWarmMixin, OpenAIResponsesLLMService):
+    _sent_instruction = None
+
     async def _warm_cache(self, tools):
         with logger.catch(message="OpenAI prompt cache warmup failed"):
             invocation = await self.get_llm_adapter().get_llm_invocation_params(
@@ -486,7 +488,20 @@ class DograhOpenAIResponsesLLMService(PromptCacheWarmMixin, OpenAIResponsesLLMSe
         # Left out, Responses makes a schema strict and optional arguments required.
         for tool in params.get("tools", []):
             tool["strict"] = bool(tool.get("strict"))
+        # The prompt goes first in the input, where OpenAI caches it for every
+        # model and where the prewarm puts it. From gpt-6.2 on, `instructions`
+        # is placed after the input and left uncached.
+        if instruction := params.pop("instructions", None):
+            prompt = {"role": "developer", "content": instruction}
+            params["input"] = [prompt, *params["input"]]
         return params
+
+    def _apply_previous_response_optimization(self, params, full_input):
+        # A continued response keeps the prompt it started with.
+        if self._settings.system_instruction != self._sent_instruction:
+            self._clear_previous_response_state()
+            self._sent_instruction = self._settings.system_instruction
+        return super()._apply_previous_response_optimization(params, full_input)
 
 
 class OpenRouterLLMService(OpenAISpokenToolCallMixin, BaseOpenRouterLLMService):

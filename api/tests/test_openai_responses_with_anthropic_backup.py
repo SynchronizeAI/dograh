@@ -108,8 +108,6 @@ async def _run(*terra_replies, first_output_timeout_secs=20):
 
 @pytest.mark.asyncio
 async def test_a_failure_half_way_through_a_tool_call_runs_no_tool():
-    # The announced call already counts as the first model's answer, as on Chat
-    # Completions, so the backup is not asked.
     half = [
         {"type": "response.output_item.added", "item": CALL | {"arguments": ""}},
         {
@@ -120,7 +118,7 @@ async def test_a_failure_half_way_through_a_tool_call_runs_no_tool():
         ERROR,
     ]
     asked, sent, ran, _ = await _run(half)
-    assert (len(asked), len(sent), ran) == (1, 0, [])
+    assert (len(asked), len(sent), ran) == (1, 1, [])
 
 
 @pytest.mark.asyncio

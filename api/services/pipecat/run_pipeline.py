@@ -1236,6 +1236,9 @@ async def _run_pipeline_impl(
     user_context_aggregator.add_event_handler(
         "on_user_turn_started", engine._interrupt_tool_waiting_speech
     )
+    assistant_context_aggregator.add_event_handler(
+        "on_assistant_turn_stopped", engine.tell_unheard
+    )
 
     pipeline_metrics_aggregator = PipelineMetricsAggregator()
 

@@ -157,7 +157,8 @@ class Call:
                     engine.call_monitor,
                     llm,
                     AgentGenerationProcessor(
-                        generation_started_callback=engine.create_generation_started_callback()
+                        generation_started_callback=engine.create_generation_started_callback(),
+                        llm_text_frame_callback=engine.create_llm_text_frame_callback(),
                     ),
                     tts,
                     self.transport.output(),
@@ -167,6 +168,9 @@ class Call:
             enable_rtvi=False,
         )
         engine.call_worker = self.task
+        pair.assistant().add_event_handler(
+            "on_assistant_turn_stopped", engine.tell_unheard
+        )
         engine.call_monitor.bind_user(pair.user(), idle_timeout=idle)
         self.said: list[str] = []
         self.speaking = False
@@ -423,3 +427,24 @@ async def test_a_goodbye_cut_off_is_said_again_for_a_wordless_end(wrapped):
 
     assert "들어가세요." in "".join(call.said)
     assert context["call_status"] == EndTaskReason.END_CALL.value
+
+
+@pytest.mark.asyncio
+async def test_an_interrupted_answer_tells_the_model_what_was_not_played(wrapped):
+    answer = "방문은 목요일 오후에 가능해요. 주차할 곳이 있는지도 알려 주세요."
+    call = Call(
+        [
+            MockLLMService.create_text_chunks(answer),
+            MockLLMService.create_text_chunks(ANSWER),
+        ],
+        wrapped=wrapped,
+    )
+    await call.run(speaks("잠깐만 그날은 안 돼요", over_the_goodbye))
+
+    told = [
+        m["content"]
+        for m in call.context.get_messages()
+        if m.get("role") == "developer"
+    ]
+    assert len(told) == 1
+    assert "cut off" in told[0] and answer in told[0]

@@ -2738,6 +2738,22 @@ class PipecatEngine:
             return
         self._current_llm_generation_reference_text += text
 
+    async def tell_unheard(self, _aggregator, message) -> None:
+        """Put what of an interrupted answer was not played before the model."""
+        written = self._current_llm_generation_reference_text
+        self._current_llm_generation_reference_text = ""
+        heard = message.content
+        if not message.interrupted or written.split() == heard.split():
+            return
+        if written.strip():
+            self.context.add_message(
+                {
+                    "role": "developer",
+                    "content": "Your last answer was cut off before all of it was "
+                    f'played. You wrote: "{written}" Played to them: "{heard}"',
+                }
+            )
+
     def is_call_disposed(self):
         """Check whether a call has been disposed by the engine"""
         return self._call_disposed

@@ -693,6 +693,8 @@ class PipecatEngine:
             name,
             transition_func,
             is_node_transition=True,
+            # An end that hears nothing more is not talked out of.
+            survives_interruption=agent.workflow.nodes[transition_to_node].ends_at_once,
         )
 
     async def _register_knowledge_base_function(

@@ -568,3 +568,54 @@ async def test_a_failed_generation_during_the_wish_is_not_an_answer(backup):
     assert context["call_status"] == (
         EndTaskReason.END_CALL if backup else EndTaskReason.PIPELINE_ERROR
     ).value
+
+
+async def speaks_over_the_refusal(call):
+    await call.until(lambda: call.speaking)
+    await asyncio.sleep(0.2)
+    await call.hears("그리고 지금 녹음도 지워 주세요")
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_the_model_called_is_not_talked_out_of(wrapped):
+    sentence = "이 전화에서는 녹음을 끌 수 없어 지금 통화를 마칠게요."
+    call = Call(
+        [end_call("네, 알겠어요."), MockLLMService.create_text_chunks(sentence)],
+        wrapped=wrapped,
+        refusal=True,
+        idle=30,
+    )
+    context = await call.run(speaks_over_the_refusal)
+
+    assert "".join(call.said) == "네, 알겠어요." + sentence
+    assert call.heard == []
+    assert "bye" in context["nodes_visited"]
+    assert context["call_status"] == EndTaskReason.END_CALL.value
+
+
+@pytest.mark.asyncio
+async def test_a_hang_up_right_after_the_refusal_keeps_the_node_visited(wrapped):
+    call = Call([end_call("네, 알겠어요.")], wrapped=wrapped, refusal=True, idle=30)
+
+    async def person(call):
+        await call.until(lambda: call.engine._mute_pipeline)
+        await call.engine.end_call_with_reason(
+            EndTaskReason.USER_HANGUP.value, abort_immediately=True
+        )
+
+    context = await call.run(person)
+
+    assert "bye" in context["nodes_visited"]
+    assert context["call_status"] == EndTaskReason.USER_HANGUP.value
+
+
+@pytest.mark.asyncio
+async def test_an_ordinary_end_is_still_held_for_its_words(wrapped):
+    call = Call(
+        [end_call("네, 알겠어요."), MockLLMService.create_text_chunks(ANSWER)],
+        wrapped=wrapped,
+    )
+    context = await call.run(speaks_over_the_refusal)
+
+    assert "bye" not in context["nodes_visited"]
+    assert ANSWER in "".join(call.said)

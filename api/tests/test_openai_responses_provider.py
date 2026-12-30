@@ -7,7 +7,12 @@ from unittest.mock import AsyncMock
 import pytest
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
-from pipecat.frames.frames import LLMContextFrame, LLMTextFrame
+from pipecat.frames.frames import (
+    LLMContextFrame,
+    LLMTextFrame,
+    UserStoppedSpeakingFrame,
+    UserTurnResponseCancelFrame,
+)
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
@@ -169,3 +174,69 @@ async def test_a_responses_backup_answers_when_the_first_model_fails():
 
     assert asked == ["gpt-6.1-terra", "gpt-6-luna"]
     assert said == ["From backup."]
+
+
+@pytest.mark.parametrize("backup", [False, True])
+@pytest.mark.parametrize("commit", [False, True])
+@pytest.mark.asyncio
+async def test_a_speculative_tool_call_waits_for_the_turn(commit, backup):
+    requests, ran = [], []
+    call = {"type": "function_call", "id": "i", "call_id": "c", "name": "look_up"}
+    call["arguments"] = "{}"
+
+    async def stand_in(socket):
+        async for raw in socket:
+            requests.append(request := json.loads(raw))
+            events = [
+                {"type": "response.output_item.added", "item": call},
+                {"type": "response.output_item.done", "item": call},
+                {"type": "response.completed", "response": {"id": "r"}},
+            ]
+            for event in events:
+                event["stream_id"] = request["stream_id"]
+                await socket.send(json.dumps(event))
+
+    async def look_up(params):
+        ran.append(True)
+        await params.result_callback({}, properties=None)
+
+    async with serve(stand_in, "127.0.0.1", 0) as server:
+        llm = OpenAIConfig(
+            api_key="k",
+            model="gpt-6.1-terra",
+            base_url=f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1",
+            use_responses_api=True,
+        )
+        policy = None
+        if backup:
+            target = llm.model_copy(update={"model": "gpt-6-luna"})
+            policy = {"rules": [{"condition": {"type": "error"}, "target": target}]}
+        service = create_llm_service(
+            EffectiveAIModelConfiguration(llm=llm, llm_fallback=policy)
+        )
+        service.register_function("look_up", look_up)
+        context = LLMContext(
+            [{"role": "user", "content": "my sink"}],
+            ToolsSchema([FunctionSchema("look_up", "Look up", {}, [])]),
+        )
+        task = asyncio.create_task(
+            run_test(
+                service,
+                frames_to_send=[
+                    LLMContextFrame(context, speculation=True),
+                    SleepFrame(sleep=1),
+                    UserStoppedSpeakingFrame()
+                    if commit
+                    else UserTurnResponseCancelFrame(),
+                    SleepFrame(sleep=1),
+                ],
+            )
+        )
+        await asyncio.sleep(0.8)
+        before = list(ran)
+        await task
+
+    assert before == []
+    # A backup composite holds the call; a lone service withdraws and asks again.
+    assert ran == ([True] if commit and backup else [])
+    assert len(requests) == 1

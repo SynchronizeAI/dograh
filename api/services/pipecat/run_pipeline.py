@@ -908,6 +908,9 @@ async def _run_pipeline_impl(
     if hasattr(call_direction, "value"):
         call_direction = call_direction.value
     call_direction = call_direction or merged_call_context_vars.get("direction")
+    # One workflow serves both directions; a delayed start is for placed calls.
+    if start_node and call_direction == "inbound":
+        start_node.delayed_start = False
     pre_call_fetch_task = start_pre_call_fetch(
         start_node,
         call_direction,

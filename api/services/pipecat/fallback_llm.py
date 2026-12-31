@@ -312,6 +312,8 @@ class FallbackLLMProcessor(LLMService):
         if race.interrupted and asyncio.current_task() is attempt.task:
             return
         if isinstance(frame, ErrorFrame):
+            if race.silence_asked and frame.metadata.get("dograh_completed_empty"):
+                return  # the answer to silence, not a failure
             attempt.error = frame
             race.changed.set()
             if race.winner is not attempt:

@@ -8,6 +8,7 @@ import pytest
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.frames.frames import (
+    ErrorFrame,
     LLMContextFrame,
     LLMTextFrame,
     UserStoppedSpeakingFrame,
@@ -18,11 +19,14 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
 )
+from pipecat.tests import MockLLMService
 from pipecat.tests.utils import SleepFrame, run_test
 from websockets.asyncio.server import serve
 
 from api.schemas.ai_model_configuration import EffectiveAIModelConfiguration
+from api.schemas.llm_fallback import ErrorCondition
 from api.services.configuration.registry import OpenAILLMService as OpenAIConfig
+from api.services.pipecat.fallback_llm import FallbackLLMProcessor, FallbackRoute
 from api.services.pipecat.gemini_prefix_cache import warm_prompt_cache
 from api.services.pipecat.service_factory import (
     DograhOpenAIResponsesLLMService,
@@ -295,3 +299,38 @@ async def test_a_changed_prompt_is_sent_again_in_full():
         )
         assert ("previous_response_id" in params) is continued
         service._store_previous_response_state("r", first, [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("silence_asked", [True, False], ids=["silence", "speech"])
+async def test_an_empty_answer_to_silence_asks_no_stand_in(silence_asked):
+    async def stand_in(socket):
+        async for raw in socket:
+            done = {"type": "response.completed", "response": {"id": "r1"}}
+            done["stream_id"] = json.loads(raw)["stream_id"]
+            await socket.send(json.dumps(done))
+
+    async with serve(stand_in, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        primary = DograhOpenAIResponsesLLMService(
+            api_key="k",
+            ws_url=f"ws://127.0.0.1:{port}/v1/responses",
+            enable_direct_mode=True,
+        )
+        spare = MockLLMService(
+            mock_steps=[MockLLMService.create_text_chunks("네.")],
+            enable_direct_mode=True,
+        )
+        llm = FallbackLLMProcessor(
+            primary, routes=[FallbackRoute(ErrorCondition(type="error"), spare)]
+        )
+        llm.silence_asked = lambda: silence_asked
+        context = LLMContext([{"role": "user", "content": "여보세요"}])
+        down, up = await run_test(
+            llm, frames_to_send=[LLMContextFrame(context), SleepFrame(sleep=1)]
+        )
+
+    assert llm.fallback_metrics["started"] == (0 if silence_asked else 1)
+    said = [frame.text for frame in down if isinstance(frame, LLMTextFrame)]
+    assert said == ([] if silence_asked else ["네."])
+    assert not [frame for frame in up if isinstance(frame, ErrorFrame)]

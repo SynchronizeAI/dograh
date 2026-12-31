@@ -48,7 +48,7 @@ from api.services.pipecat.openai_spoken_tool_calls import OpenAISpokenToolCallMi
 from api.services.pipecat.spoken_tool_calls import SpokenToolCallMixin
 from api.utils.url_security import validate_user_configured_service_url
 from pipecat.frames import frames
-from pipecat.frames.frames import STTUpdateSettingsFrame
+from pipecat.frames.frames import ErrorFrame, STTUpdateSettingsFrame
 from pipecat.metrics.metrics import LLMTokenUsage
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameProcessorSetup
@@ -470,6 +470,15 @@ class OpenAILLMService(OpenAISpokenToolCallMixin, BaseOpenAILLMService):
 
 class DograhOpenAIResponsesLLMService(PromptCacheWarmMixin, OpenAIResponsesLLMService):
     _sent_instruction = None
+
+    async def _report_empty_response(self, response_id, output, **_):
+        """An empty answer, marked apart from a provider failure."""
+        types = [item.get("type") for item in output]
+        message = f"LLM response {response_id} completed with no text or function call"
+        logger.warning(f"{self}: {message} (output: {types})")
+        error = ErrorFrame(error=message)
+        error.metadata["dograh_completed_empty"] = True
+        await self.push_error_frame(error)
 
     async def _warm_cache(self, tools):
         with logger.catch(message="OpenAI prompt cache warmup failed"):

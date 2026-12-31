@@ -6,6 +6,7 @@ import json
 from copy import deepcopy
 from typing import Any
 
+from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import LLMContext
 
 _TOOL_RESPONSE_STRIP_KEYS = {"status", "status_code"}
@@ -114,10 +115,20 @@ def _get_role_and_content(message: Any) -> tuple[str | None, str | None]:
     return normalized_role, " ".join(texts) if texts else None
 
 
+def _settled_tool_result(message: Any) -> Any:
+    """A background tool's final answer can be a developer message: keep it."""
+    if isinstance(message, dict) and message.get("role") == "developer":
+        payload = async_tool_messages.parse_message(message)
+        if payload and payload.status == "finished":
+            call_id = payload.tool_call_id
+            return {"role": "tool", "tool_call_id": call_id, "content": payload.result}
+    return message
+
+
 def normalize_conversation(context: LLMContext) -> list[dict]:
     """Snapshot the text and tool messages used by out-of-band analysis."""
     messages = []
-    for message in context.messages:
+    for message in map(_settled_tool_result, context.messages):
         role, content = _get_role_and_content(message)
         if role not in ("user", "assistant", "tool"):
             continue

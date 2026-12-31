@@ -31,6 +31,7 @@ from api.services.pipecat.run_pipeline import (
     _create_non_realtime_user_turn_strategies,
     _create_user_mute_strategies,
 )
+from api.services.workflow.conversation_history import build_conversation_history
 from api.services.workflow.dto import (
     EdgeDataDTO,
     EndCallNodeData,
@@ -52,6 +53,7 @@ IDLE = 1.0
 # The turn-start settings the phone workflows run with.
 TURNS = {"turn_start_min_words": 2, "turn_start_ack_filter": True}
 ANSWER = "네, 듣고 있어요."
+NOTE = "The other side has said nothing for"
 
 
 def workflow(refusal: bool, extract: bool = False) -> WorkflowGraph:
@@ -687,4 +689,38 @@ async def test_a_refused_call_is_not_read_again(wrapped, refusal):
     assert bool(final["disposition"]["options"]) is not refusal
     assert call.engine.final_extraction_metadata()["status"] == (
         "skipped" if refusal else "pending"
+    )
+
+
+@pytest.mark.asyncio
+async def test_extraction_reads_an_answer_that_arrived_after_more_talk():
+    call = Call(
+        [
+            MockLLMService.create_mixed_chunks(
+                text="찾아볼게요.",
+                function_name="lookup",
+                arguments={},
+                tool_call_id="l1",
+            ),
+            MockLLMService.create_text_chunks("네, 말씀하세요."),
+            MockLLMService.create_text_chunks("금요일이래요."),
+            end_call("들어가세요."),
+        ]
+    )
+
+    async def person(call):
+        await call.until(lambda: "찾아" in "".join(call.said) and not call.speaking)
+        await call.hears("그리고 주차도 되나요")
+        await call.until(lambda: "말씀" in "".join(call.said))
+        call.looked_up.set()
+
+    await call.run(person)
+
+    history = build_conversation_history(call.context)
+    final = '[Tool Response: lookup]\nResponse: {"answer": "friday"}'
+    assert history.index("주차도") < history.index(final)
+    # Only tool results: no other developer message is read.
+    assert NOTE not in history
+    assert any(
+        NOTE in str(m.get("content")) for m in call.context.get_messages()
     )

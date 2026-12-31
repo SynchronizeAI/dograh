@@ -11,6 +11,7 @@ from pipecat.frames.frames import (
     ErrorFrame,
     FunctionCallResultProperties,
     HeartbeatFrame,
+    InputAudioRawFrame,
     InterruptionFrame,
     LLMContextFrame,
     LLMFullResponseEndFrame,
@@ -18,10 +19,13 @@ from pipecat.frames.frames import (
     ProposedUserStoppedSpeakingFrame,
     TranscriptionFrame,
     TTSSpeakFrame,
+    UserMuteStartedFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
     VADUserStartedSpeakingFrame,
+    VADUserStoppedSpeakingFrame,
 )
+from pipecat.audio.vad.vad_analyzer import VADAnalyzer, VADParams, VADState
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -32,7 +36,10 @@ from pipecat.processors.aggregators.llm_response_universal import (
 from pipecat.processors.filters.identity_filter import IdentityFilter
 from pipecat.tests.mock_transport import MockOutputTransport
 from pipecat.transports.base_transport import TransportParams
-from pipecat.turns.user_start import VADUserTurnStartStrategy
+from pipecat.turns.user_start import (
+    MinWordsUserTurnStartStrategy,
+    VADUserTurnStartStrategy,
+)
 from pipecat.turns.user_stop import ExternalUserTurnStopStrategy
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.utils.enums import EndTaskReason
@@ -140,8 +147,24 @@ class ControlledOutput(MockOutputTransport):
         return await super().write_audio_frame(frame)
 
 
+class ScriptedVAD(VADAnalyzer):
+    """Hears a voice in any audio that is not all zeros."""
+
+    def __init__(self):
+        super().__init__(params=VADParams(stop_secs=0.2))
+
+    def num_frames_required(self):
+        return 160
+
+    def voice_confidence(self, buffer):
+        return 0
+
+    async def analyze_audio(self, buffer):
+        return VADState.SPEAKING if any(buffer) else VADState.QUIET
+
+
 class ResponseHarness:
-    def __init__(self, *, split=True, turns=None):
+    def __init__(self, *, split=True, turns=None, vad=None):
         self.runner = create_worker_runner()
         self.llm = ControlledLLM()
         self.tts = ControlledTTS()
@@ -165,7 +188,7 @@ class ResponseHarness:
         self.user, self.assistant = LLMContextAggregatorPair(
             self.context,
             user_params=LLMUserAggregatorParams(
-                user_idle_timeout=0, user_turn_strategies=turns
+                user_idle_timeout=0, user_turn_strategies=turns, vad_analyzer=vad
             ),
             realtime_service_mode=False,
         )
@@ -274,8 +297,9 @@ class ResponseHarness:
 @pytest.fixture
 async def response(request):
     param = getattr(request, "param", True)
-    split, activate, *turns = param if isinstance(param, tuple) else (param, True)
-    harness = ResponseHarness(split=split, turns=turns[0] if turns else None)
+    split, activate, *extra = param if isinstance(param, tuple) else (param, True)
+    turns, vad = (*extra, None, None)[:2]
+    harness = ResponseHarness(split=split, turns=turns, vad=vad() if vad else None)
     try:
         await harness.start(activate=activate)
         yield harness
@@ -851,7 +875,7 @@ async def assert_idle_window(response, seconds):
     ],
     indirect=["response"],
 )
-async def test_greeting_caps_idle_until_the_first_user_reply(response, greeting_type):
+async def test_greeting_starts_the_configured_idle_window(response, greeting_type):
     response.monitor.user_idle_timeout = 10
     if greeting_type == "generated":
         speech = response.engine.speech_playback.expect_response(
@@ -868,87 +892,16 @@ async def test_greeting_caps_idle_until_the_first_user_reply(response, greeting_
     assert not speech.done
     assert response.monitor._deadline_kind != "idle"
     assert await asyncio.wait_for(speech.wait(), 1)
-    await assert_idle_window(response, 3)
-    assert response.monitor.user_idle_timeout == 10
-
-    await response.worker.queue_frame(UserStartedSpeakingFrame())
-    assert await response.worker.flush_pipeline(timeout=1)
-    assert response.monitor._deadline_kind is None
-    assert not response.idle.is_set()
-    await response.worker.queue_frame(UserStoppedSpeakingFrame())
-    await response.request()
     await assert_idle_window(response, 10)
-
-    # A later agent opening must not reapply the initial-call timeout.
-    next_greeting = await response.engine.queue_speech(
-        audio=b"\x01\x00" * 1600, greeting=True
-    )
-    assert await asyncio.wait_for(next_greeting.wait(), 1)
-    await assert_idle_window(response, 10)
-
-
-async def test_silent_caller_keeps_short_idle_window_after_reminder(response):
-    response.monitor.user_idle_timeout = 10
-    speech = await response.engine.queue_speech(audio=b"\x01\x00" * 1600, greeting=True)
-    assert await asyncio.wait_for(speech.wait(), 1)
-    await assert_idle_window(response, 3)
-    await asyncio.wait_for(response.idle.wait(), 3.3)
-    assert response.monitor._retry_count == 1
-    response.idle.clear()
-
-    # The reminder does not count as the caller's first reply.
-    await response.request()
-    await assert_idle_window(response, 3)
-
-
-@pytest.mark.parametrize("response", [True, False], indirect=True)
-@pytest.mark.parametrize("still_speaking", [False, True])
-async def test_only_speech_continuing_past_greeting_restores_idle(
-    response, still_speaking
-):
-    response.monitor.user_idle_timeout = 10
-    speech = await response.engine.queue_speech(audio=b"\x01\x00" * 6400, greeting=True)
-    await asyncio.wait_for(response.output.writing.wait(), 1)
-    # Accepted turn events also cover providers with speaking frames disabled.
-    await response.user._call_event_handler("on_user_turn_started", None)
-    if not still_speaking:
-        await response.user._call_event_handler("on_user_turn_stopped", None)
-    assert await asyncio.wait_for(speech.wait(), 1)
-
-    if still_speaking:
-        assert response.monitor._deadline_kind != "idle"
-        await response.user._call_event_handler("on_user_turn_stopped", None)
-        await response.request()
-        await assert_idle_window(response, 10)
-    else:
-        await assert_idle_window(response, 3)
-        # A duplicate stop after playback must not count as new user speech.
-        await response.user._call_event_handler("on_user_turn_stopped", None)
-        await response.request()
-        await assert_idle_window(response, 3)
 
 
 @pytest.mark.parametrize("response", [(True, False), (False, False)], indirect=True)
-async def test_supervised_greeting_uses_short_idle_after_activation(response):
+async def test_supervised_greeting_idles_only_after_activation(response):
     response.monitor.user_idle_timeout = 10
     speech = await response.engine.queue_speech(audio=b"\x01\x00" * 1600, greeting=True)
     assert await asyncio.wait_for(speech.wait(), 1)
     assert response.monitor._deadline is None
     response.monitor.activate(waiting_for_user=True)
-    await assert_idle_window(response, 3)
-
-
-@pytest.mark.parametrize("response", [True, False], indirect=True)
-async def test_interrupted_greeting_restores_configured_idle_after_reply(response):
-    response.monitor.user_idle_timeout = 10
-    speech = await response.engine.queue_speech(audio=b"\x01\x00" * 6400, greeting=True)
-    await asyncio.wait_for(response.output.writing.wait(), 1)
-    await response.worker.queue_frame(UserStartedSpeakingFrame())
-    await response.worker.queue_frame(InterruptionFrame())
-    assert await response.worker.flush_pipeline(timeout=1)
-    assert not await speech.wait()
-    await response.worker.queue_frame(UserStoppedSpeakingFrame())
-    await response.request()
     await assert_idle_window(response, 10)
 
 
@@ -1231,3 +1184,176 @@ async def test_audible_reminder_stays_when_the_caller_interrupts_it(response):
             await asyncio.sleep(0.01)
     assert asked.reminders == []
     assert asked.requests == [["다음 주에 방문하고 싶어요"]]
+
+
+# Turns start from words, as configured by default.
+WORD_TURNS = UserTurnStrategies(
+    start=[MinWordsUserTurnStartStrategy(min_words=2)],
+    stop=[ExternalUserTurnStopStrategy(timeout=0.05)],
+)
+# Real aggregator, real VAD controller: the voice frames are its own.
+VOICE = [(True, True, WORD_TURNS, ScriptedVAD)]
+EITHER_PIPELINE = VOICE + [(False, True, WORD_TURNS, ScriptedVAD)]
+
+REMINDERS = [
+    ("en-US", "Hello, are you still there?", "I want to visit next week"),
+    ("ko-KR", "여보세요, 듣고 계세요?", "다음 주에 방문하고 싶어요"),
+]
+
+
+async def hear(response, voice, seconds=0.0):
+    """Feed caller audio, so that the VAD stays in one state for ``seconds``."""
+    loop = asyncio.get_running_loop()
+    until = loop.time() + seconds
+    while True:
+        await response.worker.queue_frame(
+            InputAudioRawFrame(
+                audio=(b"\x01\x00" if voice else b"\x00\x00") * 160,
+                sample_rate=16000,
+                num_channels=1,
+            )
+        )
+        await asyncio.sleep(0.05)
+        if loop.time() >= until:
+            return
+
+
+async def armed(response, attempts):
+    """Wait for the silence window that follows ``attempts`` idle expiries."""
+    async with asyncio.timeout(3):
+        while (
+            response.monitor._retry_count != attempts
+            or response.monitor._deadline_kind != "idle"
+        ):
+            await asyncio.sleep(0.01)
+    return response.monitor._deadline.when() - asyncio.get_running_loop().time()
+
+
+async def greet(response, window):
+    response.handle_idle = True
+    response.monitor.user_idle_timeout = window
+    speech = await response.engine.queue_speech(audio=b"\x01\x00" * 1600, greeting=True)
+    assert await asyncio.wait_for(speech.wait(), 1)
+
+
+@pytest.mark.parametrize("response", VOICE, indirect=True)
+@pytest.mark.parametrize(("language", "reminder", "words"), REMINDERS)
+async def test_voice_at_the_limit_is_not_hung_up_before_its_words(
+    response, language, reminder, words
+):
+    response.engine._idle_reminder_language = language
+    asked = RecordedContexts(response.llm)
+    await greet(response, 0.6)
+    remaining = await armed(response, 1)
+    assert reminder in response.tts.spoken_text
+
+    await asyncio.sleep(remaining - 0.2)
+    await hear(response, True, 0.8)
+    assert not response.engine.is_call_disposed()
+    assert response.monitor._retry_count == 1
+    assert response.monitor._deadline is None
+
+    await response.worker.queue_frame(
+        TranscriptionFrame(words, "user", time_now_iso8601())
+    )
+    await hear(response, False)
+    await response.worker.queue_frame(ProposedUserStoppedSpeakingFrame())
+    async with asyncio.timeout(2):
+        while not asked.requests:
+            await asyncio.sleep(0.01)
+    assert words in asked.requests[0]
+    assert response.monitor._retry_count == 0
+    assert not response.engine.is_call_disposed()
+
+
+@pytest.mark.parametrize("response", VOICE, indirect=True)
+@pytest.mark.parametrize(("language", "reminder", "words"), REMINDERS)
+async def test_true_silence_gets_the_configured_window_twice(
+    response, language, reminder, words
+):
+    response.engine._idle_reminder_language = language
+    await greet(response, 10)
+    for attempts in (0, 1):
+        assert await armed(response, attempts) == pytest.approx(10, abs=0.5)
+        response.monitor._idle_expired(response.monitor._revision)
+    await asyncio.wait_for(asyncio.shield(response.task), 4)
+    assert reminder in response.tts.spoken_text
+    assert response.engine._gathered_context["call_status"] == (
+        EndTaskReason.USER_IDLE_MAX_DURATION_EXCEEDED.value
+    )
+
+
+@pytest.mark.parametrize("response", VOICE, indirect=True)
+@pytest.mark.parametrize(("language", "reminder", "words"), REMINDERS)
+async def test_noise_without_words_restarts_the_window_and_keeps_the_count(
+    response, language, reminder, words
+):
+    response.engine._idle_reminder_language = language
+    asked = RecordedContexts(response.llm)
+    await greet(response, 0.6)
+    await armed(response, 1)
+    await hear(response, True, 0.8)
+    assert response.monitor._deadline is None
+
+    await hear(response, False)
+    assert await armed(response, 1) > 0.3
+    await asyncio.wait_for(asyncio.shield(response.task), 4)
+    assert response.monitor._retry_count == 2
+    assert response.tts.spoken_text.count(reminder) == 1
+    assert asked.requests == []
+    assert response.engine._gathered_context["call_status"] == (
+        EndTaskReason.USER_IDLE_MAX_DURATION_EXCEEDED.value
+    )
+
+
+@pytest.mark.parametrize("response", EITHER_PIPELINE, indirect=True)
+async def test_nothing_happens_while_the_voice_is_active(response):
+    response.monitor.user_idle_timeout = 0.2
+    response.monitor.resume()
+    await hear(response, True, 0.7)
+    assert not response.idle.is_set()
+    assert response.monitor._deadline is None
+    await hear(response, False)
+    await asyncio.wait_for(response.idle.wait(), 2)
+
+
+@pytest.mark.parametrize("response", EITHER_PIPELINE, indirect=True)
+async def test_playback_ending_under_a_voice_does_not_start_a_window(response):
+    response.monitor.user_idle_timeout = 10
+    speech = await response.engine.queue_speech(audio=b"\x01\x00" * 6400)
+    await asyncio.wait_for(response.output.writing.wait(), 1)
+    await caller_starts(response)
+    assert await asyncio.wait_for(speech.wait(), 1)
+    assert await response.worker.flush_pipeline(timeout=1)
+    assert response.monitor._deadline is None
+
+    await response.worker.queue_frame(VADUserStoppedSpeakingFrame())
+    await assert_idle_window(response, 10)
+
+
+@pytest.mark.parametrize("response", EITHER_PIPELINE, indirect=True)
+async def test_muting_ends_a_voice_whose_stop_will_be_suppressed(response):
+    response.monitor.user_idle_timeout = 10
+    response.monitor.resume()
+    await caller_starts(response)
+    assert response.monitor._deadline is None
+    await response.worker.queue_frame(UserMuteStartedFrame())
+    await assert_idle_window(response, 10)
+
+
+@pytest.mark.parametrize("response", VOICE, indirect=True)
+async def test_voice_does_not_cancel_an_idle_hangup_already_running(response):
+    response.closing_tts.block_text = "Thank you. Goodbye."
+    response.closing_tts.release_block.clear()
+    await greet(response, 0.1)
+    await asyncio.wait_for(response.closing_tts.blocked.wait(), 4)
+    # A flush could wait behind the blocked closing, so let the frame settle.
+    # The closing's own cleanup may already have touched the task.
+    before = response.monitor._idle_task.cancelling()
+    await response.worker.queue_frame(VADUserStartedSpeakingFrame())
+    await asyncio.sleep(0.1)
+    assert response.monitor._voice_active
+    assert response.monitor._idle_task.cancelling() == before
+    response.closing_tts.release_block.set()
+    await asyncio.wait_for(asyncio.shield(response.task), 4)
+    assert response.engine.is_call_disposed()

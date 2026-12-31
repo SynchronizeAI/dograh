@@ -721,6 +721,4 @@ async def test_extraction_reads_an_answer_that_arrived_after_more_talk():
     assert history.index("주차도") < history.index(final)
     # Only tool results: no other developer message is read.
     assert NOTE not in history
-    assert any(
-        NOTE in str(m.get("content")) for m in call.context.get_messages()
-    )
+    assert any(NOTE in str(m.get("content")) for m in call.context.get_messages())

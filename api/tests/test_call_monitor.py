@@ -1172,9 +1172,9 @@ async def test_true_silence_gets_the_configured_window_each_time(response):
         assert await armed(response, attempts) == pytest.approx(10, abs=0.5)
         response.monitor._idle_expired(response.monitor._revision)
     await armed(response, 3)
-    assert [m["content"].split(". ")[0] for m in notes_in(response.context.messages)] == [
-        f"{NOTE} {seconds} seconds" for seconds in (10, 20, 30)
-    ]
+    assert [
+        m["content"].split(". ")[0] for m in notes_in(response.context.messages)
+    ] == [f"{NOTE} {seconds} seconds" for seconds in (10, 20, 30)]
     assert not response.engine.is_call_disposed()
 
 

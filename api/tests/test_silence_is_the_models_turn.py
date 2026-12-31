@@ -115,7 +115,9 @@ async def test_a_line_left_quiet_ends_at_the_calls_own_limit():
 
 @pytest.mark.asyncio
 async def test_words_said_during_the_models_silent_turn_are_answered():
-    call = scripted([text(OPENING), text(MESSAGE * 5), text("네, 말씀하세요."), end_call()])
+    call = scripted(
+        [text(OPENING), text(MESSAGE * 5), text("네, 말씀하세요."), end_call()]
+    )
 
     async def cuts_in(call):
         await call.until(lambda: len(call.asked) == 2)

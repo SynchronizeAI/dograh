@@ -7,7 +7,7 @@ from pipecat.frames.frames import HeartbeatFrame
 from pipecat.tests import MockLLMService
 from pipecat.utils.enums import EndTaskReason
 
-from api.tests.test_end_is_a_wish import Call, end_call
+from api.tests.test_end_is_a_wish import FAILS, Call, end_call
 
 IDLE = 1.0
 NOTE = "The other side has said nothing for"
@@ -127,3 +127,45 @@ async def test_words_said_during_the_models_silent_turn_are_answered():
 
     assert call.heard == ["잠깐만요 지금 받았어요"]
     assert "네, 말씀하세요." in "".join(call.said)
+
+
+def behind_stand_in(steps):
+    spare = [text("네, 여기 있어요."), text("네, 여기 있어요.")]
+    return scripted(steps, wrapped=True, backup=spare)
+
+
+@pytest.mark.asyncio
+async def test_no_stand_in_answers_the_models_silence():
+    call = behind_stand_in([text(OPENING), text(""), end_call("들어가세요.")])
+
+    context = await call.run()
+
+    assert "".join(call.said) == OPENING + "들어가세요."
+    assert call.llm.fallback_metrics["started"] == 0
+    assert context["call_status"] == EndTaskReason.END_CALL.value
+
+
+@pytest.mark.asyncio
+async def test_a_stand_in_still_covers_a_failure_on_silence():
+    call = behind_stand_in([text(OPENING), FAILS, end_call("들어가세요.")])
+
+    await call.run()
+
+    assert "여기 있어요." in "".join(call.said)
+    assert call.llm.fallback_metrics["started"] == 1
+
+
+@pytest.mark.asyncio
+async def test_an_empty_answer_to_speech_after_a_silence_is_still_a_failure():
+    call = behind_stand_in([text(OPENING), text(""), text(""), end_call()])
+
+    async def speaks_up(call):
+        await call.until(lambda: len(call.asked) == 2)
+        await asyncio.sleep(0.2)
+        assert call.llm.fallback_metrics["started"] == 0
+        await call.hears("여보세요 거기 있어요")
+
+    await call.run(speaks_up)
+
+    assert call.llm.fallback_metrics["started"] == 1
+    assert "여기 있어요." in "".join(call.said)

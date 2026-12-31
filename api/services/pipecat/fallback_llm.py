@@ -82,6 +82,7 @@ class _Race:
     winner: _Attempt | None = None
     interrupted: bool = False
     superseded: bool = False
+    silence_asked: bool = False  # saying nothing is then an answer
     speculation_verdict: asyncio.Future[bool] | None = None
 
 
@@ -122,6 +123,7 @@ class FallbackLLMProcessor(LLMService):
             raise ValueError("Fallback children must use enable_direct_mode=True")
         super().__init__(settings=primary._settings)
         self.primary = primary
+        self.silence_asked = lambda: False  # the call monitor knows
         self._services = services
         self._first_output_timeout_secs = first_output_timeout_secs
         self._fallback_metrics = {"started": 0, "won": 0}
@@ -470,7 +472,13 @@ class FallbackLLMProcessor(LLMService):
                 self._emit(attempt.error, FrameDirection.UPSTREAM, attempt)
         finally:
             attempt.done = True
-            if attempt.race.winner is None and attempt.error is None:
+            silent = attempt.race.winner is None and attempt.error is None
+            if silent and attempt.race.silence_asked and not attempt.cancelled:
+                attempt.deadline = None  # its block is already left
+                self._choose(attempt)
+                if attempt.race.winner is attempt:
+                    self._emit(LLMFullResponseEndFrame(), FrameDirection.DOWNSTREAM)
+            elif silent:
                 attempt.error = ErrorFrame(
                     error="LLM completed without answer output", processor=self
                 )
@@ -522,7 +530,7 @@ class FallbackLLMProcessor(LLMService):
             # Its deferred transition must still be retired just as it would
             # be by LLMService._begin_tool_response on a single service.
             service._discard_pending_node_transition_calls("new_context")
-        race = _Race(speculative=is_speculative)
+        race = _Race(speculative=is_speculative, silence_asked=self.silence_asked())
         if self._speculation_gate.is_speculating:
             race.speculation_verdict = asyncio.get_running_loop().create_future()
         # Speculation buys the primary time, not an earlier backup request.

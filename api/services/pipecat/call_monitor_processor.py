@@ -101,6 +101,7 @@ class CallMonitorProcessor(FrameProcessor):
         self._total_idle_events = 0
         self.on_idle_diagnostic: Callable[..., None] | None = None
         self._waiting_for_user = False
+        self._silence_asked = False  # nobody has spoken or asked since silence did
         self._user_turn_active = False
         self._voice_active = False
         self._response_during_user_turn = False
@@ -145,7 +146,7 @@ class CallMonitorProcessor(FrameProcessor):
         if not self._user_turn_active:
             self._response_during_user_turn = False
         self._user_turn_active = True
-        self._waiting_for_user = False
+        self._silence_asked = self._waiting_for_user = False
         self._retry_count = 0
         # Only an accepted interruption cancels an outstanding bot response.
         if self._deadline_kind == "idle":
@@ -268,6 +269,7 @@ class CallMonitorProcessor(FrameProcessor):
                 logger.warning("Call idle diagnostics failed")
         # Arm before requesting the turn, including if the agent queue is stuck.
         self.expect_response()
+        self._silence_asked = True
         revision = self._revision
         attempt = self._retry_count
 
@@ -344,6 +346,8 @@ class CallMonitorProcessor(FrameProcessor):
             return
         if source not in self._sources:
             source.add_event_handler("on_before_push_frame", self._watch_tool)
+            # A fallback wrapper asks no stand-in to answer a silence.
+            source.silence_asked = lambda: self._silence_asked
         self._sources[source] = enabled
 
     def _source_enabled(self, source: FrameProcessor | None) -> bool:
@@ -368,6 +372,7 @@ class CallMonitorProcessor(FrameProcessor):
         source = source if source is not None else self._response_source()
         if not self._source_enabled(source):
             return
+        self._silence_asked = False
         watch = self._start_response(source, confirmed=True)
         watch.awaiting_generation = True
 
@@ -468,6 +473,7 @@ class CallMonitorProcessor(FrameProcessor):
                 run_llm = frame.properties.run_llm
             owed = bool(frame.result) and run_llm is not False
         if owed and self._source_enabled(source):
+            self._silence_asked = False
             watch = self._start_response(source, confirmed=not self._user_turn_active)
             watch.awaiting_generation = True
 

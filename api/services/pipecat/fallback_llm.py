@@ -210,6 +210,8 @@ class FallbackLLMProcessor(LLMService):
                             result = task.result()
                         except Exception as exc:  # noqa: BLE001 - any pre-output provider error is eligible
                             errors[index] = exc
+                            if index:  # only the first target's error is raised
+                                logger.warning(f"Fallback LLM {index} failed: {exc}")
                         else:
                             if index:
                                 self._fallback_metrics["won"] += 1

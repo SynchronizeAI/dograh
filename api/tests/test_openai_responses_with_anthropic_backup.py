@@ -3,8 +3,10 @@
 import asyncio
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
+from loguru import logger
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.frames.frames import LLMContextFrame
@@ -146,3 +148,26 @@ async def test_words_already_spoken_are_not_said_again_by_the_backup():
 async def test_a_request_that_hangs_goes_to_haiku_when_the_time_is_up():
     asked, sent, _, said = await _run([], first_output_timeout_secs=0.5)
     assert len(asked) == 1 and len(sent) == 1 and said == ["From Haiku."]
+
+
+@pytest.mark.asyncio
+async def test_a_one_shot_that_fails_on_both_logs_the_backups_own_error():
+    haiku = AnthropicLLMConfiguration(api_key="k", model="claude-haiku-5-5")
+    service = create_llm_service(
+        EffectiveAIModelConfiguration(
+            llm=OpenAIConfig(api_key="k", model="gpt-6.1-terra"),
+            llm_fallback={"rules": [{"condition": {"type": "error"}, "target": haiku}]},
+        )
+    )
+    first, backup = service._services
+    first.run_inference = AsyncMock(side_effect=RuntimeError("429 from the first"))
+    backup.run_inference = AsyncMock(side_effect=RuntimeError("400 from the backup"))
+    lines = []
+    sink = logger.add(lines.append, level="WARNING", format="{message}")
+    try:
+        with pytest.raises(RuntimeError, match="429 from the first"):
+            await service.run_inference(LLMContext([]))
+    finally:
+        logger.remove(sink)
+
+    assert any("400 from the backup" in line for line in lines)

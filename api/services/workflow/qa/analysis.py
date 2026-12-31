@@ -54,7 +54,7 @@ _QA_RESPONSE_SCHEMA = {
                 "additionalProperties": False,
             },
         },
-        "call_quality_score": {"type": "number", "minimum": 1, "maximum": 10},
+        "call_quality_score": {"type": "number", "description": "From 1 to 10"},
         "overall_sentiment": {
             "type": "string",
             "enum": ["positive", "neutral", "negative"],

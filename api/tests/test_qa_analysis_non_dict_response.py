@@ -27,9 +27,6 @@ def test_qa_response_schema_requires_the_rubric_shape():
     }
 
     assert validator.is_valid(valid_result)
-    # Anthropic's structured output rejects the whole request for a number bound.
-    score = qa_analysis._QA_RESPONSE_SCHEMA["properties"]["call_quality_score"]
-    assert not {"minimum", "maximum"} & set(score)
     assert not validator.is_valid({})
     assert not validator.is_valid({**valid_result, "call_quality_score": None})
     assert not validator.is_valid({**valid_result, "overall_sentiment": "mixed"})

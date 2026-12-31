@@ -83,6 +83,7 @@ from api.services.workflow.answer_handling import (
     ANSWER_TERMINAL_REASONS,
     handle_answer,
     opening_notice_unplayed,
+    recording_refused,
 )
 from api.services.workflow.conversation_history import (
     build_conversation_history,
@@ -501,10 +502,11 @@ class PipecatEngine:
                     return
 
                 # Perform variable extraction before transitioning to new node
-                await self._perform_variable_extraction_if_needed(
-                    self.active_agent.current_node,
-                    run_in_background=self._run_transition_variable_extraction_in_background,
-                )
+                if not agent.workflow.nodes[transition_to_node].ends_at_once:
+                    await self._perform_variable_extraction_if_needed(
+                        self.active_agent.current_node,
+                        run_in_background=self._run_transition_variable_extraction_in_background,
+                    )
 
                 if not transition_is_current():
                     await function_call_params.result_callback(
@@ -1016,10 +1018,15 @@ class PipecatEngine:
             task.cancel()
         if pending:
             await asyncio.gather(*(task for task, _ in pending), return_exceptions=True)
-        skipped = opening_notice_unplayed(self._gathered_context) or call_status in (
-            EndTaskReason.PIPELINE_ERROR.value,
-            EndTaskReason.VOICEMAIL_DETECTED.value,
-            *ANSWER_TERMINAL_REASONS,
+        skipped = (
+            opening_notice_unplayed(self._gathered_context)
+            or recording_refused(self._gathered_context)
+            or call_status
+            in (
+                EndTaskReason.PIPELINE_ERROR.value,
+                EndTaskReason.VOICEMAIL_DETECTED.value,
+                *ANSWER_TERMINAL_REASONS,
+            )
         )
         requests = [request for _, request in pending] if not skipped else []
         current = self._snapshot_extraction_request(self.active_agent.current_node)
@@ -1230,6 +1237,8 @@ class PipecatEngine:
         nodes_visited = self._gathered_context.setdefault("nodes_visited", [])
         if node.name not in nodes_visited:
             nodes_visited.append(node.name)
+        if node.is_end and node.ends_at_once:
+            self._gathered_context["recording_refused"] = True
 
         # Send node transition event if callback is provided
         if emit_transition_event and self._node_transition_callback:
@@ -1257,7 +1266,11 @@ class PipecatEngine:
 
         # Summarize context in background after non-start node transitions
         # to clean up tool calls from previous nodes
-        if previous_node_id is not None and self._context_summarization_manager:
+        if (
+            previous_node_id is not None
+            and self._context_summarization_manager
+            and not node.ends_at_once
+        ):
             await self._context_summarization_manager.start()
         return True
 
@@ -1864,7 +1877,9 @@ class PipecatEngine:
             await self._defer_terminal_extraction(
                 call_status, should_extract_disposition
             )
-        elif not notice_unplayed and call_status not in (
+        elif not (
+            notice_unplayed or recording_refused(self._gathered_context)
+        ) and call_status not in (
             EndTaskReason.PIPELINE_ERROR.value,
             EndTaskReason.VOICEMAIL_DETECTED.value,
             *ANSWER_TERMINAL_REASONS,

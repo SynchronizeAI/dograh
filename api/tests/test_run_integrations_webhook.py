@@ -27,8 +27,17 @@ from api.tasks.webhook_delivery import (
 
 
 @pytest.mark.asyncio
-async def test_call_without_opening_notice_gets_webhooks_but_no_qa_or_vendors(
-    monkeypatch,
+@pytest.mark.parametrize(
+    ("gathered", "read"),
+    [
+        ({"opening_notice": "failed"}, False),
+        ({"recording_refused": True}, False),
+        ({"call_status": "end_call"}, True),
+        ({"call_disposition": "voicemail_detected"}, True),
+    ],
+)
+async def test_an_unread_call_gets_webhooks_but_no_qa_or_vendors(
+    monkeypatch, gathered, read
 ):
     hook = {
         "id": "w",
@@ -40,7 +49,7 @@ async def test_call_without_opening_notice_gets_webhooks_but_no_qa_or_vendors(
     run = SimpleNamespace(
         workflow=object(),
         definition=SimpleNamespace(workflow_json=definition, id=1),
-        gathered_context={"opening_notice": "failed"},
+        gathered_context=gathered,
         campaign_id=None,
     )
     db = run_integrations.db_client
@@ -49,7 +58,11 @@ async def test_call_without_opening_notice_gets_webhooks_but_no_qa_or_vendors(
     )
     monkeypatch.setattr(db, "get_configuration_value", AsyncMock(return_value=None))
     monkeypatch.setattr(db, "ensure_public_access_token", AsyncMock(return_value="t"))
-    qa, handlers, deliver = AsyncMock(), AsyncMock(return_value={}), AsyncMock()
+    qa, handlers, deliver = (
+        AsyncMock(return_value={}),
+        AsyncMock(return_value={}),
+        AsyncMock(),
+    )
     monkeypatch.setattr(run_integrations, "_run_qa_nodes", qa)
     monkeypatch.setattr(run_integrations, "run_completion_handlers", handlers)
     monkeypatch.setattr(run_integrations, "_enqueue_webhook_delivery", deliver)
@@ -57,9 +70,9 @@ async def test_call_without_opening_notice_gets_webhooks_but_no_qa_or_vendors(
 
     await run_integrations.run_integrations_post_workflow_run(None, 9)
 
-    qa.assert_not_awaited()
+    assert qa.await_count == int(read)
     sent = handlers.await_args.kwargs["context"].workflow_definition["nodes"]
-    assert sent == [hook]
+    assert sent == (definition["nodes"] if read else [hook])
     deliver.assert_awaited_once()
 
 

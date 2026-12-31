@@ -24,6 +24,7 @@ from pipecat.transports.base_transport import TransportParams
 from pipecat.utils.enums import EndTaskReason
 
 from api.schemas.llm_fallback import ErrorCondition
+from api.schemas.workflow_configurations import CallDispositionOption
 from api.services.pipecat.agent_generation_processor import AgentGenerationProcessor
 from api.services.pipecat.fallback_llm import FallbackLLMProcessor, FallbackRoute
 from api.services.pipecat.run_pipeline import (
@@ -33,6 +34,7 @@ from api.services.pipecat.run_pipeline import (
 from api.services.workflow.dto import (
     EdgeDataDTO,
     EndCallNodeData,
+    ExtractionVariableDTO,
     Position,
     ReactFlowDTO,
     RFEdgeDTO,
@@ -40,6 +42,9 @@ from api.services.workflow.dto import (
     StartCallNodeData,
 )
 from api.services.workflow.pipecat_engine import PipecatEngine
+from api.services.workflow.pipecat_engine_variable_extractor import (
+    VariableExtractionManager,
+)
 from api.services.workflow.workflow_graph import WorkflowGraph
 from api.tests.pipecat_test_utils import run_engine_test_pipeline
 
@@ -49,7 +54,7 @@ TURNS = {"turn_start_min_words": 2, "turn_start_ack_filter": True}
 ANSWER = "네, 듣고 있어요."
 
 
-def workflow(refusal: bool) -> WorkflowGraph:
+def workflow(refusal: bool, extract: bool = False) -> WorkflowGraph:
     at = Position(x=0, y=0)
     return WorkflowGraph(
         ReactFlowDTO(
@@ -59,7 +64,13 @@ def workflow(refusal: bool) -> WorkflowGraph:
                     type="startCall",
                     position=at,
                     data=StartCallNodeData(
-                        name="talk", prompt="talk", allow_interrupt=True
+                        name="talk",
+                        prompt="talk",
+                        allow_interrupt=True,
+                        extraction_enabled=extract,
+                        extraction_variables=[
+                            ExtractionVariableDTO(name="topic", type="string")
+                        ],
                     ),
                 ),
                 # An end node does not allow interruption; a wished end still
@@ -116,7 +127,14 @@ class Model(MockLLMService):
 
 class Call:
     def __init__(
-        self, steps, *, wrapped=False, refusal=False, idle=IDLE, backup=()
+        self,
+        steps,
+        *,
+        wrapped=False,
+        refusal=False,
+        idle=IDLE,
+        backup=(),
+        extract=False,
     ):
         self.model = Model(
             mock_steps=steps, chunk_delay=0.05, enable_direct_mode=wrapped
@@ -153,7 +171,13 @@ class Call:
         self.engine = engine = PipecatEngine(
             llm=llm,
             context=self.context,
-            workflow=workflow(refusal),
+            workflow=workflow(refusal, extract),
+            call_dispositions=(
+                [CallDispositionOption(code="asked", description="Asked")]
+                if extract
+                else None
+            ),
+            defer_final_extraction=extract,
             call_context_vars={},
             workflow_run_id=1,
         )
@@ -239,7 +263,9 @@ class Call:
 
     @property
     def heard(self):
-        return [m["content"] for m in self.context.get_messages() if m.get("role") == "user"]
+        return [
+            m["content"] for m in self.context.get_messages() if m.get("role") == "user"
+        ]
 
 
 def speaks(words, when):
@@ -271,7 +297,9 @@ def wrapped(request):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("when", [over_the_goodbye, after_the_wish, after_the_goodbye])
 async def test_the_person_goes_on_and_is_answered(wrapped, when):
-    call = Call([end_call(), MockLLMService.create_text_chunks(ANSWER)], wrapped=wrapped)
+    call = Call(
+        [end_call(), MockLLMService.create_text_chunks(ANSWER)], wrapped=wrapped
+    )
     context = await call.run(speaks("나도 할 말 있어요", when))
 
     assert call.heard == ["나도 할 말 있어요"]
@@ -284,7 +312,9 @@ async def test_the_person_goes_on_and_is_answered(wrapped, when):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("word", ["저기", "네"])
 async def test_one_word_over_the_goodbye_is_answered(wrapped, word):
-    call = Call([end_call(), MockLLMService.create_text_chunks(ANSWER)], wrapped=wrapped)
+    call = Call(
+        [end_call(), MockLLMService.create_text_chunks(ANSWER)], wrapped=wrapped
+    )
     await call.run(speaks(word, over_the_goodbye))
 
     assert call.heard == [word]
@@ -294,7 +324,9 @@ async def test_one_word_over_the_goodbye_is_answered(wrapped, word):
 @pytest.mark.asyncio
 async def test_a_sound_no_turn_is_made_of_still_takes_the_wish_back(wrapped):
     # The acknowledgement filter makes no turn of it; the model is asked anyway.
-    call = Call([end_call(), MockLLMService.create_text_chunks(ANSWER)], wrapped=wrapped)
+    call = Call(
+        [end_call(), MockLLMService.create_text_chunks(ANSWER)], wrapped=wrapped
+    )
     call.engine.call_monitor.response_timeout = 4.0
 
     async def person(call):
@@ -468,9 +500,7 @@ async def test_words_beside_an_earlier_end_do_not_stand_for_a_later_goodbye(wrap
             ("하나 더 있어요", ANSWER[-4:]),
             ("이제 다 됐어요", "할게요."),
         ):
-            await call.until(
-                lambda: after in "".join(call.said) and not call.speaking
-            )
+            await call.until(lambda: after in "".join(call.said) and not call.speaking)
             await asyncio.sleep(0.2)
             await call.hears(words)
 
@@ -565,9 +595,10 @@ async def test_a_failed_generation_during_the_wish_is_not_an_answer(backup):
     context = await call.run()
 
     assert "".join(call.said) == (GOODBYE if backup else "")
-    assert context["call_status"] == (
-        EndTaskReason.END_CALL if backup else EndTaskReason.PIPELINE_ERROR
-    ).value
+    assert (
+        context["call_status"]
+        == (EndTaskReason.END_CALL if backup else EndTaskReason.PIPELINE_ERROR).value
+    )
 
 
 async def speaks_over_the_refusal(call):
@@ -619,3 +650,31 @@ async def test_an_ordinary_end_is_still_held_for_its_words(wrapped):
 
     assert "bye" not in context["nodes_visited"]
     assert ANSWER in "".join(call.said)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", [True, False])
+async def test_a_refused_call_is_not_read_again(wrapped, refusal):
+    call = Call(
+        [end_call(None), MockLLMService.create_text_chunks(GOODBYE)],
+        wrapped=wrapped,
+        refusal=refusal,
+        extract=True,
+    )
+    with patch.object(
+        VariableExtractionManager,
+        "_perform_extraction",
+        new_callable=AsyncMock,
+        return_value={},
+    ) as extraction:
+        context = await call.run()
+
+    final = call.engine.final_extraction_logs()["final_extraction"]
+    assert "".join(call.said) == GOODBYE
+    assert context.get("recording_refused", False) is refusal
+    assert extraction.await_count == (0 if refusal else 1)
+    assert final["requests"] == []
+    assert bool(final["disposition"]["options"]) is not refusal
+    assert call.engine.final_extraction_metadata()["status"] == (
+        "skipped" if refusal else "pending"
+    )

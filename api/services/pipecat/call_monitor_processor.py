@@ -102,7 +102,7 @@ class CallMonitorProcessor(FrameProcessor):
         self.on_idle_diagnostic: Callable[..., None] | None = None
         self._waiting_for_user = False
         self._silence_asked = False  # nobody has spoken or asked since silence did
-        self.heard_at: float | None = None  # when words last came from the other side
+        self.quiet_since: float | None = None  # either side's last words
         self._user_turn_active = False
         self._voice_active = False
         self._response_during_user_turn = False
@@ -289,9 +289,9 @@ class CallMonitorProcessor(FrameProcessor):
 
         self._idle_task = asyncio.create_task(notify(), name="call-user-idle")
 
-    def seconds_unheard(self) -> int:
-        """Since their last words, or since the call started if there were none."""
-        return round(time.monotonic() - (self.heard_at or self._start_time))
+    def seconds_quiet(self) -> int:
+        """Since either side last spoke, or since the call started."""
+        return round(time.monotonic() - (self.quiet_since or self._start_time))
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
@@ -320,6 +320,7 @@ class CallMonitorProcessor(FrameProcessor):
             # output, renews the response deadline; a start alone cannot.
         elif isinstance(frame, BotStoppedSpeakingFrame):
             self._bot_speaking = False
+            self.quiet_since = time.monotonic()
             self._waiting_for_user = True
             # A transport pause is not completion of pending generation/tools.
             self._arm_idle()

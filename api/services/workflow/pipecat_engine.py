@@ -2116,7 +2116,7 @@ class PipecatEngine:
             (TranscriptionFrame, InterimTranscriptionFrame, EagerTranscriptionFrame),
         ) and frame.text.strip():
             self._unanswered_words = True
-            self.call_monitor.heard_at = time.monotonic()
+            self.call_monitor.quiet_since = time.monotonic()
             if self.end_wished:
                 await self._take_back_end()
 

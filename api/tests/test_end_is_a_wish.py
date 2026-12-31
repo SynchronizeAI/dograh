@@ -53,7 +53,7 @@ IDLE = 1.0
 # The turn-start settings the phone workflows run with.
 TURNS = {"turn_start_min_words": 2, "turn_start_ack_filter": True}
 ANSWER = "네, 듣고 있어요."
-NOTE = "Nothing has been heard from the other side for"
+NOTE = "Nobody has spoken for"
 
 
 def workflow(refusal: bool, extract: bool = False) -> WorkflowGraph:

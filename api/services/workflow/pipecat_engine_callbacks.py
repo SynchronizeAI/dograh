@@ -32,10 +32,10 @@ if TYPE_CHECKING:
 
 async def handle_user_idle(engine: "PipecatEngine", aggregator) -> None:
     """Tell the model how long the line has been silent; what follows is its choice."""
-    seconds = engine.call_monitor.seconds_unheard()
-    logger.info(f"Handling user_idle, nothing heard for {seconds} seconds")
+    seconds = engine.call_monitor.seconds_quiet()
+    logger.info(f"Handling user_idle, quiet for {seconds} seconds")
     content = (
-        f"Nothing has been heard from the other side for {seconds} seconds. "
+        f"Nobody has spoken for {seconds} seconds. "
         f"{SILENCE_CHOICE}"
     )
     await aggregator.push_frame(

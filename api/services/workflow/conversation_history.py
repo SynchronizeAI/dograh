@@ -120,7 +120,7 @@ def _get_role_and_content(message: Any) -> tuple[str | None, str | None]:
 def _settled_tool_result(message: Any) -> Any:
     """A background tool's final answer can be a developer message: keep it.
 
-    So is how long the other side went unheard, without the choice it offered.
+    So is how long nobody spoke, without the choice it offered.
     """
     if isinstance(message, dict) and message.get("role") == "developer":
         content = str(message.get("content"))

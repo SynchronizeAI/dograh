@@ -2,17 +2,22 @@
 
 import asyncio
 import time
+from types import SimpleNamespace
 
 import pytest
 from pipecat.frames.frames import (
+    BotStartedSpeakingFrame,
+    BotStoppedSpeakingFrame,
     HeartbeatFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
 from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.tests import MockLLMService
 from pipecat.utils.enums import EndTaskReason
 
+from api.services.pipecat import call_monitor_processor
 from api.services.workflow.conversation_history import (
     SILENCE_CHOICE,
     build_conversation_history,
@@ -21,7 +26,7 @@ from api.services.workflow.conversation_history import (
 from api.tests.test_end_is_a_wish import FAILS, Call, end_call
 
 IDLE = 1.0
-NOTE = "Nothing has been heard from the other side for"
+NOTE = "Nobody has spoken for"
 OPENING = "안녕하세요, 지금 통화 괜찮으세요?"
 MAILBOX = "연결이 되지 않아 음성사서함으로 연결됩니다."
 MESSAGE = "주문하신 지갑이 나왔어요."
@@ -95,16 +100,19 @@ def seconds(message):
 
 
 @pytest.mark.asyncio
-async def test_each_silence_stays_with_the_time_since_their_last_words():
+async def test_each_silence_stays_with_how_long_the_line_had_been_quiet():
     replies = [text("네, 말씀하세요."), text("여보세요?"), text(""), text("")]
     call = scripted([text(OPENING), *replies])
-    heard = []
+    heard, stopped = [], []
 
     async def falls_silent(call):
         await call.until(lambda: call.said and not call.speaking)
         heard.append(time.monotonic())
         await call.hears("잠시만요")
         # The AI speaks on the first silence, then noise without words.
+        await call.until(lambda: len(call.asked) == 3)
+        await call.until(lambda: "여보세요" in "".join(call.said) and not call.speaking)
+        stopped.append(call.stopped_at)
         await call.until(lambda: len(call.asked) == 4)
         await asyncio.sleep(0.3)
         await call.task.queue_frame(VADUserStartedSpeakingFrame())
@@ -116,8 +124,29 @@ async def test_each_silence_stays_with_the_time_since_their_last_words():
     last = notes(call.asked[4])
     assert len(last) == 3
     assert [notes(a) for a in call.asked[2:4]] == [last[:1], last[:2]]
-    for note, asked_at in zip(last, call.asked_at[2:5]):
-        assert abs(seconds(note) - (asked_at - heard[0])) < 0.7
+    # The first follows the AI's answer; after its next words the count is new.
+    assert seconds(last[0]) == 1
+    for note, asked_at in zip(last[1:], call.asked_at[3:5]):
+        assert abs(seconds(note) - (asked_at - stopped[0])) < 0.7
+
+
+@pytest.mark.asyncio
+async def test_the_ais_own_talking_is_not_quiet(monkeypatch):
+    now = [100.0]
+    clock = SimpleNamespace(monotonic=lambda: now[0])
+    monitor = Call([]).engine.call_monitor
+    monkeypatch.setattr(call_monitor_processor, "time", clock)
+    monitor.quiet_since = now[0]  # their last words
+
+    for frame, at in (
+        (BotStartedSpeakingFrame(), 105),
+        (BotStoppedSpeakingFrame(), 125),
+    ):
+        now[0] = at
+        await monitor.process_frame(frame, FrameDirection.UPSTREAM)
+    now[0] = 135
+
+    assert monitor.seconds_quiet() == 10
 
 
 @pytest.mark.asyncio

@@ -1035,7 +1035,7 @@ class RecordedContexts:
         llm.get_chat_completions = record
 
 
-NOTE = "Nothing has been heard from the other side for"
+NOTE = "Nobody has spoken for"
 
 
 def notes_in(messages):

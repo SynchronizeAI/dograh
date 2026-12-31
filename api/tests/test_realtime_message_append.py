@@ -39,7 +39,7 @@ async def test_openai_realtime_messages_append_frame_sends_conversation_item():
 @pytest.mark.asyncio
 async def test_user_idle_handler_asks_the_model_with_the_measured_silence():
     engine = SimpleNamespace(
-        call_monitor=SimpleNamespace(seconds_unheard=lambda: 20),
+        call_monitor=SimpleNamespace(seconds_quiet=lambda: 20),
     )
     aggregator = SimpleNamespace(push_frame=AsyncMock())
 
@@ -51,7 +51,7 @@ async def test_user_idle_handler_asks_the_model_with_the_measured_silence():
     assert frame.messages == [
         {
             "role": "developer",
-            "content": "Nothing has been heard from the other side for 20 seconds. "
+            "content": "Nobody has spoken for 20 seconds. "
             "An empty reply leaves the line quiet.",
         }
     ]

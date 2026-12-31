@@ -901,7 +901,7 @@ async def test_idle_timeout_resumes_after_consuming_greeting_speech(
             lambda: c.llm.get_current_step() == (2 if greeting_type == "llm" else 1)
         )
         assert c.generation_messages[-1][-1]["content"].startswith(
-            "Nothing has been heard from the other side for"
+            "Nobody has spoken for"
         )
         c.engine.end_call_with_reason.assert_not_awaited()
 

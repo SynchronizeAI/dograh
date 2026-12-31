@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from pipecat.frames.frames import LLMMessagesAppendFrame
+from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.openai.realtime import events
 
 from api.services.pipecat.realtime.openai_realtime import (
@@ -38,7 +39,11 @@ async def test_openai_realtime_messages_append_frame_sends_conversation_item():
 
 @pytest.mark.asyncio
 async def test_user_idle_handler_asks_the_model_with_the_measured_silence():
-    engine = SimpleNamespace(call_monitor=SimpleNamespace(user_idle_timeout=10.0))
+    engine = SimpleNamespace(
+        call_monitor=SimpleNamespace(user_idle_timeout=10.0),
+        context=LLMContext(),
+        _silence_note=None,
+    )
     aggregator = SimpleNamespace(push_frame=AsyncMock())
 
     await handle_user_idle(engine, aggregator, 2)

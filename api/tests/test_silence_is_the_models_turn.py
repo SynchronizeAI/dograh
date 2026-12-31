@@ -75,11 +75,39 @@ async def test_a_wordless_turn_leaves_the_line_open(wrapped):
     context = await call.run(looking)
 
     assert "네, 적었어요." in "".join(call.said)
-    assert [m["content"] for m in notes(call.asked[2])] == [
-        f"{NOTE} {seconds} seconds. An empty reply leaves the line quiet."
-        for seconds in (1, 2)
-    ]
     assert context["call_status"] == EndTaskReason.END_CALL.value
+
+
+@pytest.mark.asyncio
+async def test_the_context_holds_one_silence_note_the_latest():
+    quiet = [text("")] * 3
+    call = scripted(
+        [text(OPENING), *quiet, text("네, 적었어요."), end_call("들어가세요.")]
+    )
+
+    async def looking(call):
+        await call.until(lambda: len(call.asked) == 4)
+        await asyncio.sleep(0.2)
+        await call.hears("주소 찾았어요")
+
+    await call.run(looking)
+
+    def note(seconds):
+        return f"{NOTE} {seconds} seconds. An empty reply leaves the line quiet."
+
+    # Three silences in a row: each request holds only the newest length.
+    assert [[m["content"] for m in notes(a)] for a in call.asked[1:4]] == [
+        [note(1)],
+        [note(2)],
+        [note(3)],
+    ]
+    # A new silence after speech: the old note is gone, the new one is last.
+    assert [m["content"] for m in notes(call.asked[5])] == [note(1)]
+    assert [m["role"] for m in call.asked[5]][-3:] == [
+        "user",
+        "assistant",
+        "developer",
+    ]
 
 
 @pytest.mark.asyncio

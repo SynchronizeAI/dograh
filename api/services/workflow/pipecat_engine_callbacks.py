@@ -36,11 +36,11 @@ async def handle_user_idle(engine: "PipecatEngine", aggregator, attempt: int) ->
         f"The other side has said nothing for {seconds} seconds. "
         "An empty reply leaves the line quiet."
     )
-    await aggregator.push_frame(
-        LLMMessagesAppendFrame(
-            [{"role": "developer", "content": content}], run_llm=True
-        )
-    )
+    # One note, the latest: a row of them reads as a history it is not.
+    old, note = engine._silence_note, {"role": "developer", "content": content}
+    engine.context.transform_messages(lambda ms: [m for m in ms if m is not old])
+    engine._silence_note = note
+    await aggregator.push_frame(LLMMessagesAppendFrame([note], run_llm=True))
 
 
 # ---------------------------------------------------------------------------

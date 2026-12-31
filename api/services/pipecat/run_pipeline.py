@@ -1321,7 +1321,6 @@ async def _run_pipeline_impl(
             language=getattr(getattr(user_config, "tts", None), "language", None)
             or getattr(getattr(user_config, "stt", None), "language", None),
         )
-        engine.acknowledgment = backchannel_monitor.phrase
 
         pipeline = build_pipeline(
             transport,

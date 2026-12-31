@@ -319,7 +319,6 @@ class PipecatEngine:
         # Organization-level availability; each formatted node prompt decides
         # whether to enable recording response instructions and routing.
         self._has_recordings: bool = has_recordings
-        self.acknowledgment: str | None = None  # set where the call can say one
 
         # Background context summarization on node transitions
         self._context_compaction_enabled: bool = context_compaction_enabled
@@ -1132,7 +1131,6 @@ class PipecatEngine:
                 strip_cache_boundary_marker(text)
             ),
             has_recordings=self._has_recordings,
-            acknowledgment=self.acknowledgment,
         )
         functions = await compose_functions_for_node(
             node=node,

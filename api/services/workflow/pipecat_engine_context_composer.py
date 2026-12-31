@@ -61,6 +61,7 @@ def compose_system_prompt_for_node(
     workflow: "WorkflowGraph",
     format_prompt: Callable[[str], str],
     has_recordings: bool,
+    acknowledgment: str | None = None,
 ) -> ComposedNodePrompt:
     """Compose the full system prompt text for a workflow node.
 
@@ -88,6 +89,12 @@ def compose_system_prompt_for_node(
     recording_enabled = has_recordings and "RECORDING_ID:" in formatted_node_prompt
     if recording_enabled:
         parts.append(RECORDING_RESPONSE_MODE_INSTRUCTIONS)
+    # A fact of the call, stated up front: the reply can be asked for before it.
+    if acknowledgment:
+        parts.append(
+            "When the other side has spoken at length, this phone system itself "
+            f'says "{acknowledgment}" to them before you are heard.'
+        )
 
     return ComposedNodePrompt(
         text="\n\n".join(parts), recording_enabled=recording_enabled

@@ -82,6 +82,10 @@ class BackchannelMonitorProcessor(FrameProcessor):
             self._loop = asyncio.get_running_loop()
         return self._loop.time()
 
+    @property
+    def phrase(self) -> str | None:
+        return self._phrases[0] if self._phrases else None
+
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
         if direction == FrameDirection.DOWNSTREAM:

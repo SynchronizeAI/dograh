@@ -1,7 +1,9 @@
 """The backchannel monitor acknowledges long monologues, never short ones."""
 
 import asyncio
+from types import SimpleNamespace
 
+import pytest
 from pipecat.frames.frames import (
     EndFrame,
     UserStoppedSpeakingFrame,
@@ -13,6 +15,9 @@ from pipecat.processors.frame_processor import FrameDirection
 from api.services.pipecat.backchannel_monitor import (
     BackchannelMonitorProcessor,
     language_key,
+)
+from api.services.workflow.pipecat_engine_context_composer import (
+    compose_system_prompt_for_node,
 )
 
 
@@ -157,3 +162,22 @@ class TestLanguages:
         assert language_key("ko-KR") == "ko"
         assert language_key("en_US") == "en"
         assert language_key(None) == ""
+
+
+@pytest.mark.parametrize(
+    ("language", "said"), [("ko-KR", "네."), ("en", "mm-hmm."), ("fr", None)]
+)
+async def test_the_model_is_told_what_the_call_itself_says(language, said):
+    assert Harness(language=language).processor.phrase == said
+
+    node = SimpleNamespace(prompt="Take the message.", add_global_prompt=False)
+    text = compose_system_prompt_for_node(
+        node=node,
+        workflow=SimpleNamespace(global_node_id=None),
+        format_prompt=lambda prompt: prompt,
+        has_recordings=False,
+        acknowledgment=said,
+    ).text
+
+    assert text.startswith("Take the message.")
+    assert (f'says "{said}" to them' in text) if said else text == node.prompt

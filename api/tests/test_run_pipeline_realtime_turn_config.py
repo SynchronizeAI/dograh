@@ -16,6 +16,7 @@ from pipecat.frames.frames import (
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
+from pipecat.pipeline.pipeline import Pipeline
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMUserAggregator,
@@ -287,7 +288,6 @@ def test_ack_filter_is_opt_in_and_wires_shared_english_korean_lexicon():
     )[0]
     assert disabled._ack_tokens == frozenset()
     assert disabled._interrupt_tokens == frozenset()
-    assert disabled._ignore_filler_only is False
 
     enabled = WorkflowConfigurationDefaults(
         turn_start_strategy="min_words", turn_start_ack_filter=True
@@ -297,7 +297,6 @@ def test_ack_filter_is_opt_in_and_wires_shared_english_korean_lexicon():
     )[0]
     assert strategy._ack_tokens == ACKNOWLEDGEMENT_TOKENS
     assert strategy._interrupt_tokens == INTERRUPTION_TOKENS
-    assert strategy._ignore_filler_only is True
 
 
 def test_external_turn_stt_honors_an_explicit_min_words_request():
@@ -536,3 +535,36 @@ async def test_default_min_words_with_provider_turn_markers(
         UserStoppedSpeakingFrame,
     ):
         assert sum(isinstance(frame, frame_type) for frame in down) == int(accepted)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("word", ["어.", "음.", "Um.", "Uh.", "네."])
+async def test_one_word_said_into_silence_is_answered(word):
+    """A provider-ended turn hands its words to the LLM, however short."""
+    context = LLMContext()
+    user_aggregator = LLMUserAggregator(
+        context,
+        params=LLMUserAggregatorParams(
+            user_turn_strategies=_create_non_realtime_user_turn_strategies(
+                {
+                    "turn_start_strategy": "min_words",
+                    "turn_start_min_words": 2,
+                    "turn_start_ack_filter": True,
+                },
+                uses_external_turns=True,
+            )
+        ),
+    )
+
+    down, _ = await run_test(
+        Pipeline([user_aggregator]),
+        frames_to_send=[
+            ProposedUserStartedSpeakingFrame(),
+            TranscriptionFrame(word, "caller", "now", finalized=True),
+            ProposedUserStoppedSpeakingFrame(),
+            SleepFrame(sleep=0.1),
+        ],
+    )
+
+    assert context.get_messages() == [{"role": "user", "content": word}]
+    assert any(isinstance(frame, LLMContextFrame) for frame in down)

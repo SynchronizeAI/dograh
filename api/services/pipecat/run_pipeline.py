@@ -270,7 +270,6 @@ def _create_non_realtime_user_turn_start_strategies(
             {
                 "ack_tokens": ACKNOWLEDGEMENT_TOKENS,
                 "interrupt_tokens": INTERRUPTION_TOKENS,
-                "ignore_filler_only": True,
             }
             if run_configs.get("turn_start_ack_filter", False)
             else {}

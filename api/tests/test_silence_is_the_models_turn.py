@@ -1,16 +1,27 @@
 """On silence the model is told how long it has lasted and decides what follows."""
 
 import asyncio
+import time
 
 import pytest
-from pipecat.frames.frames import HeartbeatFrame
+from pipecat.frames.frames import (
+    HeartbeatFrame,
+    VADUserStartedSpeakingFrame,
+    VADUserStoppedSpeakingFrame,
+)
+from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.tests import MockLLMService
 from pipecat.utils.enums import EndTaskReason
 
+from api.services.workflow.conversation_history import (
+    SILENCE_CHOICE,
+    build_conversation_history,
+    normalize_conversation,
+)
 from api.tests.test_end_is_a_wish import FAILS, Call, end_call
 
 IDLE = 1.0
-NOTE = "The other side has said nothing for"
+NOTE = "Nothing has been heard from the other side for"
 OPENING = "안녕하세요, 지금 통화 괜찮으세요?"
 MAILBOX = "연결이 되지 않아 음성사서함으로 연결됩니다."
 MESSAGE = "주문하신 지갑이 나왔어요."
@@ -23,11 +34,12 @@ def text(words):
 def scripted(steps, **kwargs):
     """A call whose model records what each of its requests was asked to read."""
     call = Call(steps, idle=IDLE, **kwargs)
-    call.asked = []
+    call.asked, call.asked_at = [], []
     generate = call.model.get_chat_completions
 
     async def record(context):
         call.asked.append([dict(m) for m in context.get_messages()])
+        call.asked_at.append(time.monotonic())
         return await generate(context)
 
     call.model.get_chat_completions = record
@@ -78,36 +90,50 @@ async def test_a_wordless_turn_leaves_the_line_open(wrapped):
     assert context["call_status"] == EndTaskReason.END_CALL.value
 
 
+def seconds(message):
+    return int(message["content"].removeprefix(NOTE).split()[0])
+
+
 @pytest.mark.asyncio
-async def test_the_context_holds_one_silence_note_the_latest():
-    quiet = [text("")] * 3
-    call = scripted(
-        [text(OPENING), *quiet, text("네, 적었어요."), end_call("들어가세요.")]
-    )
+async def test_each_silence_stays_with_the_time_since_their_last_words():
+    replies = [text("네, 말씀하세요."), text("여보세요?"), text(""), text("")]
+    call = scripted([text(OPENING), *replies])
+    heard = []
 
-    async def looking(call):
+    async def falls_silent(call):
+        await call.until(lambda: call.said and not call.speaking)
+        heard.append(time.monotonic())
+        await call.hears("잠시만요")
+        # The AI speaks on the first silence, then noise without words.
         await call.until(lambda: len(call.asked) == 4)
-        await asyncio.sleep(0.2)
-        await call.hears("주소 찾았어요")
+        await asyncio.sleep(0.3)
+        await call.task.queue_frame(VADUserStartedSpeakingFrame())
+        await call.task.queue_frame(VADUserStoppedSpeakingFrame())
+        await call.until(lambda: len(call.asked) == 5)
 
-    await call.run(looking)
+    await call.run(falls_silent)
 
-    def note(seconds):
-        return f"{NOTE} {seconds} seconds. An empty reply leaves the line quiet."
+    last = notes(call.asked[4])
+    assert len(last) == 3
+    assert [notes(a) for a in call.asked[2:4]] == [last[:1], last[:2]]
+    for note, asked_at in zip(last, call.asked_at[2:5]):
+        assert abs(seconds(note) - (asked_at - heard[0])) < 0.7
 
-    # Three silences in a row: each request holds only the newest length.
-    assert [[m["content"] for m in notes(a)] for a in call.asked[1:4]] == [
-        [note(1)],
-        [note(2)],
-        [note(3)],
-    ]
-    # A new silence after speech: the old note is gone, the new one is last.
-    assert [m["content"] for m in notes(call.asked[5])] == [note(1)]
-    assert [m["role"] for m in call.asked[5]][-3:] == [
-        "user",
-        "assistant",
-        "developer",
-    ]
+
+@pytest.mark.asyncio
+async def test_extraction_reads_how_long_a_call_that_trailed_off_was_silent():
+    call = scripted([text(OPENING), end_call("다시 연락드릴게요.")])
+
+    await call.run()
+
+    [note] = notes(call.asked[1])
+    fact = f"event: {NOTE} {seconds(note)} seconds."
+    history = build_conversation_history(call.context)
+    assert fact in history.splitlines()
+    assert SILENCE_CHOICE not in history
+    # The saved conversation is read again after the call.
+    saved = LLMContext(messages=normalize_conversation(call.context))
+    assert build_conversation_history(saved) == history
 
 
 @pytest.mark.asyncio

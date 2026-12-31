@@ -53,7 +53,7 @@ IDLE = 1.0
 # The turn-start settings the phone workflows run with.
 TURNS = {"turn_start_min_words": 2, "turn_start_ack_filter": True}
 ANSWER = "네, 듣고 있어요."
-NOTE = "The other side has said nothing for"
+NOTE = "Nothing has been heard from the other side for"
 
 
 def workflow(refusal: bool, extract: bool = False) -> WorkflowGraph:
@@ -719,6 +719,7 @@ async def test_extraction_reads_an_answer_that_arrived_after_more_talk():
     history = build_conversation_history(call.context)
     final = '[Tool Response: lookup]\nResponse: {"answer": "friday"}'
     assert history.index("주차도") < history.index(final)
-    # Only tool results: no other developer message is read.
-    assert NOTE not in history
+    # Of the silence note only the fact is read, not the choice it offered.
+    assert f"event: {NOTE}" in history
+    assert "empty reply" not in history
     assert any(NOTE in str(m.get("content")) for m in call.context.get_messages())

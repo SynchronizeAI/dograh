@@ -3,7 +3,6 @@ from unittest.mock import AsyncMock
 
 import pytest
 from pipecat.frames.frames import LLMMessagesAppendFrame
-from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.openai.realtime import events
 
 from api.services.pipecat.realtime.openai_realtime import (
@@ -40,13 +39,11 @@ async def test_openai_realtime_messages_append_frame_sends_conversation_item():
 @pytest.mark.asyncio
 async def test_user_idle_handler_asks_the_model_with_the_measured_silence():
     engine = SimpleNamespace(
-        call_monitor=SimpleNamespace(user_idle_timeout=10.0),
-        context=LLMContext(),
-        _silence_note=None,
+        call_monitor=SimpleNamespace(seconds_unheard=lambda: 20),
     )
     aggregator = SimpleNamespace(push_frame=AsyncMock())
 
-    await handle_user_idle(engine, aggregator, 2)
+    await handle_user_idle(engine, aggregator)
 
     frame = aggregator.push_frame.await_args.args[0]
     assert isinstance(frame, LLMMessagesAppendFrame)
@@ -54,7 +51,7 @@ async def test_user_idle_handler_asks_the_model_with_the_measured_silence():
     assert frame.messages == [
         {
             "role": "developer",
-            "content": "The other side has said nothing for 20 seconds. "
+            "content": "Nothing has been heard from the other side for 20 seconds. "
             "An empty reply leaves the line quiet.",
         }
     ]

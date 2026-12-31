@@ -19,6 +19,8 @@ from pipecat.frames.frames import (
 )
 from pipecat.utils.enums import EndTaskReason
 
+from api.services.workflow.conversation_history import SILENCE_CHOICE
+
 if TYPE_CHECKING:
     from api.services.workflow.pipecat_engine import PipecatEngine
 
@@ -28,19 +30,19 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 
 
-async def handle_user_idle(engine: "PipecatEngine", aggregator, attempt: int) -> None:
+async def handle_user_idle(engine: "PipecatEngine", aggregator) -> None:
     """Tell the model how long the line has been silent; what follows is its choice."""
-    seconds = round(attempt * engine.call_monitor.user_idle_timeout)
-    logger.info(f"Handling user_idle after {seconds} seconds")
+    seconds = engine.call_monitor.seconds_unheard()
+    logger.info(f"Handling user_idle, nothing heard for {seconds} seconds")
     content = (
-        f"The other side has said nothing for {seconds} seconds. "
-        "An empty reply leaves the line quiet."
+        f"Nothing has been heard from the other side for {seconds} seconds. "
+        f"{SILENCE_CHOICE}"
     )
-    # One note, the latest: a row of them reads as a history it is not.
-    old, note = engine._silence_note, {"role": "developer", "content": content}
-    engine.context.transform_messages(lambda ms: [m for m in ms if m is not old])
-    engine._silence_note = note
-    await aggregator.push_frame(LLMMessagesAppendFrame([note], run_llm=True))
+    await aggregator.push_frame(
+        LLMMessagesAppendFrame(
+            [{"role": "developer", "content": content}], run_llm=True
+        )
+    )
 
 
 # ---------------------------------------------------------------------------

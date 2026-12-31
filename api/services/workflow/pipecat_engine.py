@@ -228,7 +228,6 @@ class PipecatEngine:
         # whether their words have arrived since the model was last asked, and
         # the closing they have already been played.
         self._end_wished_from: Node | None = None
-        self._silence_note: dict | None = None
         self._unanswered_words = False
         self._initial_agent_startup: asyncio.Task[bool] | None = None
         self._gathered_context: dict = {}
@@ -2117,6 +2116,7 @@ class PipecatEngine:
             (TranscriptionFrame, InterimTranscriptionFrame, EagerTranscriptionFrame),
         ) and frame.text.strip():
             self._unanswered_words = True
+            self.call_monitor.heard_at = time.monotonic()
             if self.end_wished:
                 await self._take_back_end()
 
@@ -2184,9 +2184,7 @@ class PipecatEngine:
         if self.end_wished:
             await self.end_call_with_reason(EndTaskReason.END_CALL.value)
             return
-        await engine_callbacks.handle_user_idle(
-            self, self.call_monitor.user_aggregator, attempt
-        )
+        await engine_callbacks.handle_user_idle(self, self.call_monitor.user_aggregator)
 
     def create_max_duration_callback(self):
         """

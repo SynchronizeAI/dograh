@@ -1035,7 +1035,7 @@ class RecordedContexts:
         llm.get_chat_completions = record
 
 
-NOTE = "The other side has said nothing for"
+NOTE = "Nothing has been heard from the other side for"
 
 
 def notes_in(messages):
@@ -1172,8 +1172,7 @@ async def test_true_silence_gets_the_configured_window_each_time(response):
         assert await armed(response, attempts) == pytest.approx(10, abs=0.5)
         response.monitor._idle_expired(response.monitor._revision)
     await armed(response, 3)
-    [note] = notes_in(response.context.messages)
-    assert note["content"].startswith(f"{NOTE} 30 seconds.")
+    assert len(notes_in(response.context.messages)) == 3
     assert not response.engine.is_call_disposed()
 
 
@@ -1187,7 +1186,7 @@ async def test_noise_without_words_restarts_the_window_and_keeps_the_count(respo
     await hear(response, False)
     assert await armed(response, 1) > 0.3
     await armed(response, 2)
-    assert len(notes_in(response.context.messages)) == 1
+    assert len(notes_in(response.context.messages)) == 2
 
 
 @pytest.mark.parametrize("response", EITHER_PIPELINE, indirect=True)

@@ -9,6 +9,8 @@ from typing import Any
 from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import LLMContext
 
+# Ends the note that tells the model how long the line has been silent.
+SILENCE_CHOICE = "An empty reply leaves the line quiet."
 _TOOL_RESPONSE_STRIP_KEYS = {"status", "status_code"}
 _TOOL_MESSAGE_MAX_CHARS = 2000
 _TRANSITION_RESPONSE = '{"status": "done"}'
@@ -116,8 +118,15 @@ def _get_role_and_content(message: Any) -> tuple[str | None, str | None]:
 
 
 def _settled_tool_result(message: Any) -> Any:
-    """A background tool's final answer can be a developer message: keep it."""
+    """A background tool's final answer can be a developer message: keep it.
+
+    So is how long the other side went unheard, without the choice it offered.
+    """
     if isinstance(message, dict) and message.get("role") == "developer":
+        content = str(message.get("content"))
+        if content.endswith(SILENCE_CHOICE):
+            fact = content.removesuffix(SILENCE_CHOICE).rstrip()
+            return {"role": "event", "content": fact}
         payload = async_tool_messages.parse_message(message)
         if payload and payload.status == "finished":
             call_id = payload.tool_call_id
@@ -130,7 +139,7 @@ def normalize_conversation(context: LLMContext) -> list[dict]:
     messages = []
     for message in map(_settled_tool_result, context.messages):
         role, content = _get_role_and_content(message)
-        if role not in ("user", "assistant", "tool"):
+        if role not in ("user", "assistant", "tool", "event"):
             continue
         normalized = {"role": role, "content": content or ""}
         if isinstance(message, dict):
@@ -150,7 +159,7 @@ def build_conversation_history(context: LLMContext) -> str:
 
     for message in context.messages:
         role, content = _get_role_and_content(message)
-        if role in ("assistant", "user") and content:
+        if role in ("assistant", "user", "event") and content:
             lines.append(f"{role}: {content}")
 
         if not isinstance(message, dict):

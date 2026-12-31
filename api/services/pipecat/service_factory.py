@@ -1056,6 +1056,8 @@ def create_single_stt_service(
             # turn strategies behave as for Nova. With endpoint detection on,
             # Soniox ends the turn and the pipeline follows it (external turns).
             vad_force_turn_endpoint=not _soniox_endpointing(user_config.stt),
+            # An early request goes out at VAD stop; its reply waits for the commit.
+            eager_end_of_turn_stability_timeout=0,
             sample_rate=audio_config.transport_in_sample_rate,
             **eager_kwargs,
         )
@@ -1777,6 +1779,7 @@ def create_llm_service_from_provider(
     usage_context: str | None = None,
     enable_prompt_cache_warmup: bool = False,
     use_responses_api: bool = False,
+    service_tier: str | None = None,
 ):
     """Create an LLM service from explicit provider/model/api_key.
 
@@ -1851,6 +1854,7 @@ def create_llm_service_from_provider(
                 enable_direct_mode=enable_direct_mode,
                 api_key=api_key,
                 settings=settings,
+                service_tier=service_tier,
                 **kwargs,
             )
         if "gpt-5" in model:
@@ -2381,6 +2385,7 @@ def _create_single_llm_service(
         kwargs["use_responses_api"] = getattr(
             user_config.llm, "use_responses_api", False
         )
+        kwargs["service_tier"] = getattr(user_config.llm, "service_tier", None)
     elif provider == ServiceProviders.OPENROUTER.value:
         kwargs["base_url"] = user_config.llm.base_url
         kwargs["provider_order"] = getattr(user_config.llm, "provider_order", None)

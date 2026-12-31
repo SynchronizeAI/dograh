@@ -45,6 +45,13 @@ def test_only_the_configured_model_uses_the_responses_api():
     assert service._ws_url == "wss://api.openai.com/v1/responses"
 
 
+def test_fast_mode_is_asked_for_only_when_configured():
+    assert _service(use_responses_api=True)._service_tier is None
+    assert _service(use_responses_api=True, service_tier="fast")._service_tier == "fast"
+    with pytest.raises(ValueError):
+        _service(use_responses_api=True, service_tier="ultrafast")
+
+
 @pytest.mark.asyncio
 async def test_a_tool_is_answered_over_one_connection():
     requests, connections, answered = [], [], []

@@ -575,6 +575,11 @@ class OpenAILLMService(BaseChatLLMConfiguration):
         description="With the Responses API, prewarm the prompt cache while the "
         "greeting plays.",
     )
+    service_tier: Literal["fast"] | None = Field(
+        default=None,
+        description="With the Responses API, OpenAI's Fast mode, billed above the "
+        "standard token price. Leave blank for standard processing.",
+    )
 
 
 @register_llm(provider=ATLASCLOUD_PROVIDER)

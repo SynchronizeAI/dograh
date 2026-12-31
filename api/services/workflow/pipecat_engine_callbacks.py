@@ -14,6 +14,9 @@ import re
 from typing import TYPE_CHECKING
 
 from loguru import logger
+from pipecat.frames.frames import (
+    LLMMessagesAppendFrame,
+)
 from pipecat.utils.enums import EndTaskReason
 
 if TYPE_CHECKING:
@@ -25,39 +28,19 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 
 
-async def handle_user_idle(engine: "PipecatEngine", _aggregator, attempt: int) -> None:
-    """Execute the monitor's idle decision; timing and retry state live there."""
-    logger.info(f"Handling user_idle, attempt: {attempt}")
-    if attempt > 1:
-        await engine.end_call_with_reason(
-            EndTaskReason.USER_IDLE_MAX_DURATION_EXCEEDED.value
-        )
-        return
-    language = (engine._idle_reminder_language or "en").casefold()
+async def handle_user_idle(engine: "PipecatEngine", aggregator, attempt: int) -> None:
+    """Tell the model how long the line has been silent; what follows is its choice."""
+    seconds = round(attempt * engine.call_monitor.user_idle_timeout)
+    logger.info(f"Handling user_idle after {seconds} seconds")
     content = (
-        "여보세요, 듣고 계세요?"
-        if language.startswith("ko")
-        else "Hello, are you still there?"
+        f"The other side has said nothing for {seconds} seconds. "
+        "An empty reply leaves the line quiet."
     )
-    if engine._is_realtime:
-        speech = engine.speech_playback.expect_response(
-            source=engine.active_agent.llm,
-            interrupt_on_user_speech=True,
+    await aggregator.push_frame(
+        LLMMessagesAppendFrame(
+            [{"role": "developer", "content": content}], run_llm=True
         )
-        speech.manage_text = False
-        await engine.active_agent.speak(
-            content, append_to_context=True, persist_to_logs=False
-        )
-    else:
-        speech = await engine.queue_speech(
-            content,
-            append_to_context=True,
-            persist_to_logs=False,
-            interrupt_on_user_speech=True,
-        )
-    if not await speech.wait():
-        engine.call_monitor.cancel()
-        engine.call_monitor.resume()
+    )
 
 
 # ---------------------------------------------------------------------------

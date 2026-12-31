@@ -882,7 +882,6 @@ async def test_idle_timeout_resumes_after_consuming_greeting_speech(
     async with late_call(
         simple_workflow, greeting_type, idle_timeout=0.2, classify=classifier
     ) as c:
-        c.engine._idle_reminder_language = "ko-KR"
         await c.say("Hello?")
         await asyncio.sleep(0.25)
         assert not c.idle_events
@@ -895,17 +894,15 @@ async def test_idle_timeout_resumes_after_consuming_greeting_speech(
         # The 250 ms playback wait must not turn a short utterance into a
         # >100 ms machine candidate or request an additional opening reply.
         classifier.assert_not_awaited()
-        reminder_chunks_before = c.output.chunks_written
         await until(lambda: len(c.idle_events) == 1)
-        # Keep this focused on the first reminder while letting its playback
-        # finish; a later idle window belongs to the separate retry policy.
+        # Keep this focused on the first silence; a later window is its own turn.
         c.engine.call_monitor.user_idle_timeout = 30
         await until(
-            lambda: "여보세요, 듣고 계세요?" in c.tts.received_texts
-            and c.output.chunks_written > reminder_chunks_before
+            lambda: c.llm.get_current_step() == (2 if greeting_type == "llm" else 1)
         )
-        assert len(c.idle_events) == 1
-        assert c.llm.get_current_step() == (1 if greeting_type == "llm" else 0)
+        assert c.generation_messages[-1][-1]["content"].startswith(
+            "The other side has said nothing for"
+        )
         c.engine.end_call_with_reason.assert_not_awaited()
 
 

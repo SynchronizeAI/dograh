@@ -266,7 +266,8 @@ class CallMonitorProcessor(FrameProcessor):
                 )
             except Exception:
                 logger.warning("Call idle diagnostics failed")
-        # The idle callback owns its engine speech; it does not request an LLM turn.
+        # Arm before requesting the turn, including if the agent queue is stuck.
+        self.expect_response()
         revision = self._revision
         attempt = self._retry_count
 
@@ -280,7 +281,7 @@ class CallMonitorProcessor(FrameProcessor):
             try:
                 await self._on_user_idle(attempt)
             except Exception:
-                logger.exception("Could not request the call's idle reminder")
+                logger.exception("Could not request the model's turn on silence")
                 # The already-armed response deadline still bounds this failure.
 
         self._idle_task = asyncio.create_task(notify(), name="call-user-idle")

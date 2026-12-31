@@ -298,15 +298,19 @@ def wrapped(request):
 @pytest.mark.parametrize("when", [over_the_goodbye, after_the_wish, after_the_goodbye])
 async def test_the_person_goes_on_and_is_answered(wrapped, when):
     call = Call(
-        [end_call(), MockLLMService.create_text_chunks(ANSWER)], wrapped=wrapped
+        [
+            end_call(),
+            MockLLMService.create_text_chunks(ANSWER),
+            end_call("네, 들어가세요."),
+        ],
+        wrapped=wrapped,
     )
-    context = await call.run(speaks("나도 할 말 있어요", when))
+    await call.run(speaks("나도 할 말 있어요", when))
 
     assert call.heard == ["나도 할 말 있어요"]
     assert ANSWER in "".join(call.said)
-    assert call.model.get_current_step() == 2
-    # The talk went on, so it is the idle handling that ends it, not the wish.
-    assert context["call_status"] != EndTaskReason.END_CALL.value
+    # The talk went on: the silence after it asks the model; no old wish ends it.
+    assert call.model.get_current_step() == 3
 
 
 @pytest.mark.asyncio
@@ -325,7 +329,12 @@ async def test_one_word_over_the_goodbye_is_answered(wrapped, word):
 async def test_a_sound_no_turn_is_made_of_still_takes_the_wish_back(wrapped):
     # The acknowledgement filter makes no turn of it; the model is asked anyway.
     call = Call(
-        [end_call(), MockLLMService.create_text_chunks(ANSWER)], wrapped=wrapped
+        [
+            end_call(),
+            MockLLMService.create_text_chunks(ANSWER),
+            end_call("네, 들어가세요."),
+        ],
+        wrapped=wrapped,
     )
     call.engine.call_monitor.response_timeout = 4.0
 
@@ -535,6 +544,7 @@ async def test_an_interrupted_answer_tells_the_model_what_was_not_played(wrapped
         [
             MockLLMService.create_text_chunks(answer),
             MockLLMService.create_text_chunks(ANSWER),
+            end_call("네, 들어가세요."),
         ],
         wrapped=wrapped,
     )
@@ -543,10 +553,10 @@ async def test_an_interrupted_answer_tells_the_model_what_was_not_played(wrapped
     told = [
         m["content"]
         for m in call.context.get_messages()
-        if m.get("role") == "developer"
+        if m.get("role") == "developer" and "cut off" in m["content"]
     ]
     assert len(told) == 1
-    assert "cut off" in told[0] and answer in told[0]
+    assert answer in told[0]
 
 
 def look_up_then_end():

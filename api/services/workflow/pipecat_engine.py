@@ -170,7 +170,6 @@ class PipecatEngine:
         defer_final_extraction: bool = False,
         closing_message: str | None = None,
         closing_tts=None,
-        idle_reminder_language: str | None = None,
     ):
         self._call_worker = task
         self._is_realtime = is_realtime
@@ -219,7 +218,6 @@ class PipecatEngine:
         )
         self._call_dispositions = tuple(call_dispositions or ())
         self._closing_message, self._closing_tts = closing_message, closing_tts
-        self._idle_reminder_language = idle_reminder_language
         self._initialized = False
         self._call_disposed = False
         self._shutdown_task: asyncio.Task | None = None

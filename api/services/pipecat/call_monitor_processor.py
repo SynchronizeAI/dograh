@@ -81,6 +81,7 @@ class CallMonitorProcessor(FrameProcessor):
         tool_timeout: float = 180,
         max_call_duration_seconds: int = DEFAULT_MAX_CALL_DURATION_SECONDS,
         max_duration_end_task_callback: Callable[[], Awaitable[None]] | None = None,
+        end_is_wished: Callable[[], bool] = lambda: False,
     ):
         super().__init__()
         self.response_timeout = response_timeout
@@ -90,6 +91,7 @@ class CallMonitorProcessor(FrameProcessor):
         self._on_response_timeout = on_response_timeout
         self._on_user_idle = on_user_idle
         self._conversation_enabled = conversation_enabled
+        self._end_is_wished = end_is_wished
         self._sources: dict[FrameProcessor, Callable[[], bool]] = {}
         self._response_watch: _ResponseWatch | None = None
         self._deadline: asyncio.TimerHandle | None = None
@@ -266,8 +268,10 @@ class CallMonitorProcessor(FrameProcessor):
             return
         self._cancel_deadline()
         self._deadline_kind = "idle"
+        # A wished end with nothing more to say does not wait a second silence.
+        had = self.silence_had and self._end_is_wished()
         self._deadline = asyncio.get_running_loop().call_later(
-            self.user_idle_timeout, self._idle_expired, self._revision
+            0 if had else self.user_idle_timeout, self._idle_expired, self._revision
         )
 
     def _idle_expired(self, revision: int) -> None:

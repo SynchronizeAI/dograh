@@ -268,6 +268,7 @@ class PipecatEngine:
             on_response_timeout=self._on_response_timeout,
             on_user_idle=self._on_user_idle,
             conversation_enabled=self._conversation_enabled,
+            end_is_wished=lambda: self.end_wished is not None,
             max_duration_end_task_callback=self.create_max_duration_callback(),
         )
         self.speech_playback.add_observer(self.call_monitor)
@@ -588,7 +589,7 @@ class PipecatEngine:
 
                 next_node = agent.workflow.nodes[transition_to_node]
                 closing = None
-                goodbye_due = silence_had = False
+                goodbye_due = False
                 if next_node.is_end:
                     words = self.speech_playback.latest_response(agent.llm)
                     # A wordless end asks the model for its last words, once. At
@@ -599,10 +600,7 @@ class PipecatEngine:
                             next_node.ends_at_once or not words
                         )
                     else:
-                        # Nothing more is said, and they have had their silence.
-                        silent = not (words or speech_queued)
-                        silence_had = silent and self.call_monitor.silence_had
-                        goodbye_due = silent and not (wished or silence_had)
+                        goodbye_due = not (wished or words or speech_queued)
                     if self._unanswered_words:
                         await self._take_back_end()
                     closing = words
@@ -632,8 +630,6 @@ class PipecatEngine:
                             elif failed:
                                 reason = EndTaskReason.PIPELINE_ERROR
                             await self.end_call_with_reason(reason.value)
-                    elif silence_had and self.end_wished and self.agent_can_act(agent):
-                        await self.end_call_with_reason(EndTaskReason.END_CALL.value)
 
                 result = {"status": "done"}
                 if wish:

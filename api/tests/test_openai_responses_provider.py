@@ -60,7 +60,7 @@ def test_only_a_silent_turn_thinks_before_it_answers():
     service = _service(use_responses_api=True)
     asked = {"input": [{"role": "user", "content": "삐."}]}
     spoken = service._build_response_params(asked)
-    service.empty_reply_answers = lambda: True
+    service.line_is_silent = lambda: True
     silent = service._build_response_params(asked)
 
     assert spoken["reasoning"] == {"effort": "none"} and "include" not in spoken

@@ -42,6 +42,7 @@ from api.services.workflow.dto import (
     RFNodeDTO,
     StartCallNodeData,
 )
+from api.services.workflow.conversation_history import OverSpeechMessage
 from api.services.workflow.pipecat_engine import PipecatEngine
 from api.services.workflow.pipecat_engine_variable_extractor import (
     VariableExtractionManager,
@@ -143,7 +144,9 @@ class Call:
         )
         llm = self.model
         if wrapped:
-            spare = MockLLMService(mock_steps=list(backup), enable_direct_mode=True)
+            self.spare = spare = MockLLMService(
+                mock_steps=list(backup), enable_direct_mode=True
+            )
             llm = FallbackLLMProcessor(
                 self.model,
                 routes=[FallbackRoute(ErrorCondition(type="error"), spare)],
@@ -328,8 +331,8 @@ async def test_one_word_over_the_goodbye_is_answered(wrapped, word):
 
 
 @pytest.mark.asyncio
-async def test_a_sound_no_turn_is_made_of_still_takes_the_wish_back(wrapped):
-    # The acknowledgement filter makes no turn of it; the model is asked anyway.
+async def test_an_acknowledgement_over_the_goodbye_takes_the_wish_back(wrapped):
+    # It does not stop the goodbye, and is its turn once the goodbye is over.
     call = Call(
         [
             end_call(),
@@ -808,3 +811,45 @@ async def test_a_mailbox_that_is_ended_without_a_word_is_still_told_why():
     assert prompt.startswith(reason)
     assert any(str(m.get("content")).startswith(NOTE) for m in messages)
     assert "".join(call.said) == GOODBYE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", [ANSWER, ""], ids=["answered", "left_unanswered"])
+async def test_words_that_did_not_stop_the_ai_are_its_next_turn(wrapped, reply):
+    question = "내일 오전에 방문해도 될까요?"
+    call = Call(
+        [
+            MockLLMService.create_text_chunks(question),
+            MockLLMService.create_text_chunks(reply),
+            end_call("네, 들어가세요."),
+        ],
+        wrapped=wrapped,
+    )
+    context = await call.run(speaks("네네", lambda call: call.speaking))
+
+    assert call.heard == ["네네"]
+    said, note, words = [
+        m for m in call.context.get_messages() if m.get("role") != "system"
+    ][:3]
+    assert (said["content"], note["content"], words["content"]) == (
+        question,
+        OverSpeechMessage()["content"],
+        "네네",
+    )
+    assert "".join(call.said) == question + reply + "네, 들어가세요."
+    if wrapped:
+        assert call.spare.get_current_step() == 0  # nothing stood in
+    assert context["call_status"] == EndTaskReason.END_CALL.value
+
+
+@pytest.mark.asyncio
+async def test_a_call_ends_after_an_acknowledgement_of_its_goodbye(wrapped):
+    call = Call(
+        [end_call(), NOTHING, end_call("네, 들어가세요.")],
+        wrapped=wrapped,
+    )
+    context = await call.run(speaks("네", over_the_goodbye))
+
+    assert call.heard == ["네"]
+    assert call.model.get_current_step() == 3
+    assert context["call_status"] == EndTaskReason.END_CALL.value

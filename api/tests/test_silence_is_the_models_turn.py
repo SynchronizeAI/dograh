@@ -44,7 +44,9 @@ def scripted(steps, **kwargs):
     async def record(context):
         call.asked.append([dict(m) for m in context.get_messages()])
         call.asked_at.append(time.monotonic())
-        call.may_think.append(getattr(call.model, "silence_asked", lambda: False)())
+        call.may_think.append(
+            getattr(call.model, "empty_reply_answers", lambda: False)()
+        )
         return await generate(context)
 
     call.model.get_chat_completions = record

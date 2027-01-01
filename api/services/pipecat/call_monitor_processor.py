@@ -9,6 +9,7 @@ from loguru import logger
 
 from api.schemas.workflow_configurations import DEFAULT_MAX_CALL_DURATION_SECONDS
 from api.services.pipecat.speech_playback import PlaybackOutcome
+from api.services.workflow.conversation_history import OverSpeechMessage
 from pipecat.frames.frames import (
     BotSpeakingFrame,
     BotStartedSpeakingFrame,
@@ -99,7 +100,8 @@ class CallMonitorProcessor(FrameProcessor):
         self._total_idle_events = 0
         self.on_idle_diagnostic: Callable[..., None] | None = None
         self._waiting_for_user = False
-        self._silence_asked = False  # nobody has spoken or asked since silence did
+        self._empty_reply_answers = False  # saying nothing would answer this turn
+        self._words_over_bot = False  # this turn is words that did not stop the AI
         self.quiet_since: float | None = None  # either side's last words
         self._user_turn_active = False
         self._voice_active = False
@@ -126,6 +128,10 @@ class CallMonitorProcessor(FrameProcessor):
             aggregator.user_turn_controller.add_event_handler(
                 "on_user_turn_inference_triggered", self._user_inference_requested
             )
+            # Synchronous, so the note precedes the words in the context.
+            aggregator.user_turn_controller.add_event_handler(
+                "on_user_turn_started", self._turn_reported
+            )
         self.user_idle_timeout = idle_timeout
 
     def _unbind_user(self) -> None:
@@ -139,13 +145,23 @@ class CallMonitorProcessor(FrameProcessor):
             self.user_aggregator.user_turn_controller.remove_event_handler(
                 "on_user_turn_inference_triggered", self._user_inference_requested
             )
+            self.user_aggregator.user_turn_controller.remove_event_handler(
+                "on_user_turn_started", self._turn_reported
+            )
             self.user_aggregator = None
+
+    def _turn_reported(self, _controller, strategy, _params) -> None:
+        self._words_over_bot = getattr(strategy, "over_bot", False)
+        self._empty_reply_answers = self._words_over_bot
+        if self._words_over_bot:
+            self.user_aggregator.context.add_message(OverSpeechMessage())
 
     def _user_started(self, _aggregator=None, *_args) -> None:
         if not self._user_turn_active:
             self._response_during_user_turn = False
         self._user_turn_active = True
-        self._silence_asked = self._waiting_for_user = False
+        self._empty_reply_answers = self._words_over_bot
+        self._waiting_for_user = False
         self._retry_count = 0
         # Only an accepted interruption cancels an outstanding bot response.
         if self._deadline_kind == "idle":
@@ -178,6 +194,7 @@ class CallMonitorProcessor(FrameProcessor):
             self._complete_response(watch)
         elif not self._response_during_user_turn:
             self.expect_response()
+            self._empty_reply_answers = self._words_over_bot
 
     @property
     def active(self) -> bool:
@@ -263,7 +280,7 @@ class CallMonitorProcessor(FrameProcessor):
                 logger.warning("Call idle diagnostics failed")
         # Arm before requesting the turn, including if the agent queue is stuck.
         self.expect_response()
-        self._silence_asked = True
+        self._empty_reply_answers = True
         revision = self._revision
         attempt = self._retry_count
 
@@ -346,7 +363,7 @@ class CallMonitorProcessor(FrameProcessor):
         if source not in self._sources:
             source.add_event_handler("on_before_push_frame", self._watch_tool)
             # A fallback wrapper asks no stand-in to answer a silence.
-            source.silence_asked = lambda: self._silence_asked
+            source.empty_reply_answers = lambda: self._empty_reply_answers
         self._sources[source] = enabled
 
     def _source_enabled(self, source: FrameProcessor | None) -> bool:
@@ -371,7 +388,7 @@ class CallMonitorProcessor(FrameProcessor):
         source = source if source is not None else self._response_source()
         if not self._source_enabled(source):
             return
-        self._silence_asked = False
+        self._empty_reply_answers = False
         watch = self._start_response(source, confirmed=True)
         watch.awaiting_generation = True
 
@@ -471,7 +488,7 @@ class CallMonitorProcessor(FrameProcessor):
                 run_llm = frame.properties.run_llm
             owed = bool(frame.result) and run_llm is not False
         if owed and self._source_enabled(source):
-            self._silence_asked = False
+            self._empty_reply_answers = False
             watch = self._start_response(source, confirmed=not self._user_turn_active)
             watch.awaiting_generation = True
 

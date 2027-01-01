@@ -82,7 +82,7 @@ class _Race:
     winner: _Attempt | None = None
     interrupted: bool = False
     superseded: bool = False
-    silence_asked: bool = False  # saying nothing is then an answer
+    empty_reply_answers: bool = False  # saying nothing is then an answer
     speculation_verdict: asyncio.Future[bool] | None = None
 
 
@@ -123,9 +123,9 @@ class FallbackLLMProcessor(LLMService):
             raise ValueError("Fallback children must use enable_direct_mode=True")
         super().__init__(settings=primary._settings)
         self.primary = primary
-        self.silence_asked = lambda: False  # the call monitor knows
+        self.empty_reply_answers = lambda: False  # the call monitor knows
         for service in services:
-            service.silence_asked = lambda: self.silence_asked()
+            service.empty_reply_answers = lambda: self.empty_reply_answers()
         self._services = services
         self._first_output_timeout_secs = first_output_timeout_secs
         self._fallback_metrics = {"started": 0, "won": 0}
@@ -314,8 +314,10 @@ class FallbackLLMProcessor(LLMService):
         if race.interrupted and asyncio.current_task() is attempt.task:
             return
         if isinstance(frame, ErrorFrame):
-            if race.silence_asked and frame.metadata.get("dograh_completed_empty"):
-                return  # the answer to silence, not a failure
+            if race.empty_reply_answers and frame.metadata.get(
+                "dograh_completed_empty"
+            ):
+                return  # an answer here, not a failure
             attempt.error = frame
             race.changed.set()
             if race.winner is not attempt:
@@ -475,7 +477,7 @@ class FallbackLLMProcessor(LLMService):
         finally:
             attempt.done = True
             silent = attempt.race.winner is None and attempt.error is None
-            if silent and attempt.race.silence_asked and not attempt.cancelled:
+            if silent and attempt.race.empty_reply_answers and not attempt.cancelled:
                 attempt.deadline = None  # its block is already left
                 self._choose(attempt)
                 if attempt.race.winner is attempt:
@@ -532,7 +534,9 @@ class FallbackLLMProcessor(LLMService):
             # Its deferred transition must still be retired just as it would
             # be by LLMService._begin_tool_response on a single service.
             service._discard_pending_node_transition_calls("new_context")
-        race = _Race(speculative=is_speculative, silence_asked=self.silence_asked())
+        race = _Race(
+            speculative=is_speculative, empty_reply_answers=self.empty_reply_answers()
+        )
         if self._speculation_gate.is_speculating:
             race.speculation_verdict = asyncio.get_running_loop().create_future()
         # Speculation buys the primary time, not an earlier backup request.

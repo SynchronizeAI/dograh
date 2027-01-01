@@ -14,18 +14,31 @@ _TOOL_MESSAGE_MAX_CHARS = 2000
 _TRANSITION_RESPONSE = '{"status": "done"}'
 
 
-class SilenceMessage(dict):
-    """The note that asks the model's turn on silence, keeping its seconds.
+class FactMessage(dict):
+    """A fact from code about a turn the model may leave unanswered.
 
     Only role/content are sent to providers. Analysis reads the fact alone.
     """
 
-    def __init__(self, seconds: int):
-        self.fact = f"Nobody has spoken for {seconds} seconds."
+    def __init__(self, fact: str):
+        self.fact = fact
         super().__init__(
-            role="developer",
-            content=f"{self.fact} An empty reply leaves the line quiet.",
+            role="developer", content=f"{fact} An empty reply leaves the line quiet."
         )
+
+
+class SilenceMessage(FactMessage):
+    """The note that asks the model's turn on silence."""
+
+    def __init__(self, seconds: int):
+        super().__init__(f"Nobody has spoken for {seconds} seconds.")
+
+
+class OverSpeechMessage(FactMessage):
+    """The note beside words that did not stop the AI."""
+
+    def __init__(self):
+        super().__init__("These words were said while you were speaking.")
 
 
 def _build_tool_call_name_lookup(context: LLMContext) -> dict[str, str]:
@@ -132,9 +145,9 @@ def _get_role_and_content(message: Any) -> tuple[str | None, str | None]:
 def _settled_tool_result(message: Any) -> Any:
     """A background tool's final answer can be a developer message: keep it.
 
-    So is how long nobody spoke, without the choice the note offered.
+    So is a fact code told the model, without the choice the note offered.
     """
-    if isinstance(message, SilenceMessage):
+    if isinstance(message, FactMessage):
         return {"role": "event", "content": message.fact}
     if isinstance(message, dict) and message.get("role") == "developer":
         payload = async_tool_messages.parse_message(message)

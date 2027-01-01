@@ -17,6 +17,7 @@ from typing import (
 )
 
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
+from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
@@ -130,6 +131,8 @@ CALL_STATUS_CONTEXT_KEY = "call_status"
 FINAL_EXTRACTION_TIMEOUT_SECONDS = 10.0
 INITIAL_AGENT_STARTUP_TIMEOUT_SECONDS = 20.0
 CLOSING_PLAYBACK_TIMEOUT_SECONDS = 35.0
+# How long the other end of the line may take to say that keys went out.
+DTMF_CONFIRM_SECONDS = 10.0
 CLOSING_TERMINATION_STATUSES = {EndTaskReason.USER_IDLE_MAX_DURATION_EXCEEDED.value, EndTaskReason.CALL_DURATION_EXCEEDED.value}  # fmt: skip
 
 
@@ -265,6 +268,7 @@ class PipecatEngine:
             on_response_timeout=self._on_response_timeout,
             on_user_idle=self._on_user_idle,
             conversation_enabled=self._conversation_enabled,
+            end_is_wished=lambda: self.end_wished is not None,
             max_duration_end_task_callback=self.create_max_duration_callback(),
         )
         self.speech_playback.add_observer(self.call_monitor)
@@ -784,6 +788,32 @@ class PipecatEngine:
             "retrieve_from_knowledge_base", agent.bind_tool(self, retrieve_kb_func)
         )
 
+    async def _press_keys(self, params: FunctionCallParams) -> None:
+        keys = str(params.arguments.get("keys", ""))
+        try:
+            buttons = [KeypadEntry(key) for key in keys]
+        except ValueError:
+            await params.result_callback({"error": "Only 0-9, * and # are keys."})
+            return
+        if not await self._transport_output.send_dtmf(
+            buttons, DTMF_CONFIRM_SECONDS
+        ):
+            note = "The line did not confirm the keys."
+            await params.result_callback({"status": "unconfirmed", "note": note})
+            return
+        result = {"status": "sent"}
+        if greeting := self.get_start_greeting():
+            if greeting[0] == "text":
+                result["opening"] = greeting[1]
+            result["call"] = (
+                "The opening was said before these keys; whoever answers after them "
+                "has not heard who is calling or that the call is recorded."
+            )
+        # Nothing to say until the menu, or whoever follows it, is heard.
+        await params.result_callback(
+            result, properties=FunctionCallResultProperties(run_llm=False)
+        )
+
     async def _perform_variable_extraction_if_needed(
         self,
         node: Optional[Node],
@@ -1134,6 +1164,17 @@ class PipecatEngine:
             await self._register_knowledge_base_function(
                 node.document_uuids, agent=agent
             )
+        # Placed calls only, on a line that can press keys and confirm it.
+        can_press = getattr(self._transport_output, "sends_dtmf", False) and (
+            self._call_context_vars.get("direction") == "outbound"
+        )
+        if can_press and not node.is_end:
+            agent.llm.register_function(
+                "press_keys",
+                agent.bind_tool(self, self._press_keys),
+                cancel_on_interruption=False,  # the menu talks over us
+                timeout_secs=DTMF_CONFIRM_SECONDS * 2,
+            )
         prompt = compose_system_prompt_for_node(
             node=node,
             workflow=agent.workflow,
@@ -1146,6 +1187,7 @@ class PipecatEngine:
             node=node,
             custom_tool_manager=manager,
             format_prompt=self._format_prompt,
+            can_press_keys=can_press,
         )
         # As in Pipecat Flows, a node's functions replace the previous node's:
         # a handler the new node does not offer can no longer be called.

@@ -531,10 +531,11 @@ async def test_default_min_words_with_provider_turn_markers(
     for frame_type in (
         UserStartedSpeakingFrame,
         InterruptionFrame,
-        LLMContextFrame,
         UserStoppedSpeakingFrame,
     ):
         assert sum(isinstance(frame, frame_type) for frame in down) == int(accepted)
+    # Words below the threshold stop nothing and still reach the context.
+    assert [message["content"] for message in context.messages] == [text]
 
 
 @pytest.mark.asyncio

@@ -470,6 +470,7 @@ class OpenAILLMService(OpenAISpokenToolCallMixin, BaseOpenAILLMService):
 
 class DograhOpenAIResponsesLLMService(PromptCacheWarmMixin, OpenAIResponsesLLMService):
     _sent_instruction = None
+    empty_reply_answers = staticmethod(lambda: False)  # the call monitor knows
 
     async def _warm_cache(self, tools):
         with logger.catch(message="OpenAI prompt cache warmup failed"):

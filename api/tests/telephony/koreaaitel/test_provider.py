@@ -5,6 +5,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from api.services.pipecat.audio_config import AudioConfig
+from api.services.telephony.providers.koreaaitel import transport
 from api.services.telephony.providers.koreaaitel.provider import (
     KoreaAITelProvider,
     compute_signature,
@@ -335,3 +337,26 @@ async def test_vendor_stop_ends_pipecats_receive_loop():
         m async for m in _WebSocketMessageIterator(_VendorStopEndsInput(socket))
     ]
     assert received == [media] and socket._texts == [never_read]
+
+
+@pytest.mark.parametrize(
+    "calls_api_url, presses", [(None, False), ("https://app.example/kr-ai", True)]
+)
+async def test_keys_are_offered_only_on_the_stream_known_to_press_them(
+    calls_api_url, presses
+):
+    config = {"provider": "koreaaitel", "calls_api_url": calls_api_url}
+    with patch.object(
+        transport,
+        "load_credentials_for_transport",
+        AsyncMock(return_value=config),
+        create=True,
+    ):
+        built = await transport.create_transport(
+            MagicMock(),
+            1,
+            AudioConfig(transport_in_sample_rate=8000, transport_out_sample_rate=8000),
+            1,
+            stream_id="MZ1",
+        )
+    assert built.output().sends_dtmf is presses

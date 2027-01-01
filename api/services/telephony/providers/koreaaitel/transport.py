@@ -12,6 +12,7 @@ from pipecat.transports.websocket.fastapi import (
 from api.services.pipecat.audio_config import AudioConfig
 from api.services.pipecat.audio_mixer import build_audio_out_mixer
 from api.services.pipecat.transport_params import realtime_param_overrides
+from api.services.telephony.factory import load_credentials_for_transport
 
 from .serializers import TwilioFrameSerializer
 
@@ -61,10 +62,16 @@ async def create_transport(
 ):
     """No credentials and no REST hang-up: pipecat closes the socket and the reply to
     ``<Connect action>`` hangs up."""
+    config = await load_credentials_for_transport(
+        organization_id, telephony_configuration_id, "koreaaitel"
+    )
     serializer = TwilioFrameSerializer(
         stream_sid=stream_id,
         params=TwilioFrameSerializer.InputParams(auto_hang_up=False),
     )
+    # A call placed through calls_api_url streams from a bridge that presses keys and echoes
+    # their mark; the vendor's own stream is not known to do either.
+    serializer.sends_dtmf = bool(config.get("calls_api_url"))
 
     mixer = await build_audio_out_mixer(
         audio_config.transport_out_sample_rate, ambient_noise_config

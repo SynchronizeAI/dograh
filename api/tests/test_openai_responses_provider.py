@@ -302,8 +302,10 @@ async def test_a_changed_prompt_is_sent_again_in_full():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("silence_asked", [True, False], ids=["silence", "speech"])
-async def test_an_empty_answer_to_silence_asks_no_stand_in(silence_asked):
+@pytest.mark.parametrize(
+    "empty_reply_answers", [True, False], ids=["silence", "speech"]
+)
+async def test_an_empty_answer_to_silence_asks_no_stand_in(empty_reply_answers):
     async def stand_in(socket):
         async for raw in socket:
             done = {"type": "response.completed", "response": {"id": "r1"}}
@@ -324,13 +326,13 @@ async def test_an_empty_answer_to_silence_asks_no_stand_in(silence_asked):
         llm = FallbackLLMProcessor(
             primary, routes=[FallbackRoute(ErrorCondition(type="error"), spare)]
         )
-        llm.silence_asked = lambda: silence_asked
+        llm.empty_reply_answers = lambda: empty_reply_answers
         context = LLMContext([{"role": "user", "content": "여보세요"}])
         down, up = await run_test(
             llm, frames_to_send=[LLMContextFrame(context), SleepFrame(sleep=1)]
         )
 
-    assert llm.fallback_metrics["started"] == (0 if silence_asked else 1)
+    assert llm.fallback_metrics["started"] == (0 if empty_reply_answers else 1)
     said = [frame.text for frame in down if isinstance(frame, LLMTextFrame)]
-    assert said == ([] if silence_asked else ["네."])
+    assert said == ([] if empty_reply_answers else ["네."])
     assert not [frame for frame in up if isinstance(frame, ErrorFrame)]

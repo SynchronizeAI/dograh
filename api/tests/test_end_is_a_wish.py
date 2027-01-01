@@ -859,3 +859,17 @@ async def test_a_call_ends_after_an_acknowledgement_of_its_goodbye(wrapped):
     assert call.heard == ["네"]
     assert call.model.get_current_step() == 3
     assert context["call_status"] == EndTaskReason.END_CALL.value
+
+
+@pytest.mark.asyncio
+async def test_a_wordless_end_after_their_silence_hangs_up_at_once(wrapped):
+    call = Call(
+        [MockLLMService.create_text_chunks(GOODBYE), end_call(None), NOTHING],
+        wrapped=wrapped,
+    )
+    context = await call.run()
+
+    assert call.model.get_current_step() == 2  # nothing more is asked of the model
+    assert context["call_status"] == EndTaskReason.END_CALL.value
+    # One silence after the goodbye, not a second one after the end.
+    assert IDLE * 0.9 <= call.ended_at - call.stopped_at < IDLE * 1.8

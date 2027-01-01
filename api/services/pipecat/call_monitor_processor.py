@@ -103,6 +103,8 @@ class CallMonitorProcessor(FrameProcessor):
         self._empty_reply_answers = False  # saying nothing would answer this turn
         self._words_over_bot = False  # this turn is words that did not stop the AI
         self.quiet_since: float | None = None  # either side's last words
+        # A silence window ran out on the AI's last words; None before it has any.
+        self.silence_had: bool | None = None
         self._user_turn_active = False
         self._voice_active = False
         self._response_during_user_turn = False
@@ -168,6 +170,7 @@ class CallMonitorProcessor(FrameProcessor):
         self._empty_reply_answers = self._words_over_bot
         self._waiting_for_user = False
         self._retry_count = 0
+        self.silence_had = self.silence_had and False  # None stays None
         # Only an accepted interruption cancels an outstanding bot response.
         if self._deadline_kind == "idle":
             self._cancel_deadline()
@@ -274,6 +277,8 @@ class CallMonitorProcessor(FrameProcessor):
         if not self._idle_eligible():
             return
         self._waiting_for_user = False
+        if self.silence_had is False:
+            self.silence_had = True
         self._retry_count += 1
         self._total_idle_events += 1
         if self.on_idle_diagnostic is not None:
@@ -321,6 +326,7 @@ class CallMonitorProcessor(FrameProcessor):
         elif isinstance(frame, VADUserStartedSpeakingFrame):
             # Voice holds the silence window; it is not yet a reply.
             self._voice_active = True
+            self.silence_had = self.silence_had and False
             if self._deadline_kind == "idle":
                 self._cancel_deadline()
         # A muted caller's VAD stop is suppressed, so muting ends the voice too.
@@ -336,6 +342,7 @@ class CallMonitorProcessor(FrameProcessor):
         elif isinstance(frame, BotStoppedSpeakingFrame):
             self._bot_speaking = False
             self.quiet_since = time.monotonic()
+            self.silence_had = False
             self._waiting_for_user = True
             # A transport pause is not completion of pending generation/tools.
             self._arm_idle()

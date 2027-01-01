@@ -138,7 +138,9 @@ class Call:
         idle=IDLE,
         backup=(),
         extract=False,
+        limit=10.0,  # how long a step, or the call, may take before it is stuck
     ):
+        self.limit = limit
         self.model = Model(
             mock_steps=steps, chunk_delay=0.05, enable_direct_mode=wrapped
         )
@@ -237,7 +239,7 @@ class Call:
             self.said.append(frame.text)
 
     async def until(self, condition):
-        async with asyncio.timeout(10):
+        async with asyncio.timeout(self.limit):
             while not condition():
                 await asyncio.sleep(0.01)
 
@@ -260,7 +262,11 @@ class Call:
             return_value=1,
         ):
             await run_engine_test_pipeline(
-                self.task, self.engine, self.transport, on_ready=ready
+                self.task,
+                self.engine,
+                self.transport,
+                on_ready=ready,
+                timeout=self.limit,
             )
         await speaker[0]
         self.ended_at = time.monotonic()

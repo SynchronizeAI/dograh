@@ -19,7 +19,6 @@ from typing import (
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.frames.frames import (
-    OutputDTMFUrgentFrame,
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
     CancelFrame,
@@ -132,6 +131,8 @@ CALL_STATUS_CONTEXT_KEY = "call_status"
 FINAL_EXTRACTION_TIMEOUT_SECONDS = 10.0
 INITIAL_AGENT_STARTUP_TIMEOUT_SECONDS = 20.0
 CLOSING_PLAYBACK_TIMEOUT_SECONDS = 35.0
+# How long the other end of the line may take to say that keys went out.
+DTMF_CONFIRM_SECONDS = 10.0
 CLOSING_TERMINATION_STATUSES = {EndTaskReason.USER_IDLE_MAX_DURATION_EXCEEDED.value, EndTaskReason.CALL_DURATION_EXCEEDED.value}  # fmt: skip
 
 
@@ -793,9 +794,12 @@ class PipecatEngine:
         except ValueError:
             await params.result_callback({"error": "Only 0-9, * and # are keys."})
             return
-        # Urgent: the menu talking over us must not drop the keys.
-        await params.llm.push_frame(OutputDTMFUrgentFrame(buttons=buttons))
-        self._gathered_context.setdefault("keys_pressed", []).append(keys)
+        if not await self._transport_output.send_dtmf(
+            buttons, DTMF_CONFIRM_SECONDS
+        ):
+            error = "The line did not confirm the keys, so they may not have gone out."
+            await params.result_callback({"status": "not_sent", "error": error})
+            return
         result = {"status": "sent"}
         greeting = self.get_start_greeting()
         if greeting and greeting[0] == "text":
@@ -1159,12 +1163,16 @@ class PipecatEngine:
             await self._register_knowledge_base_function(
                 node.document_uuids, agent=agent
             )
-        placed_call = self._call_context_vars.get("direction") == "outbound"
+        # Only a line that can press keys, and confirm it, offers them.
+        placed_call = getattr(self._transport_output, "sends_dtmf", False) and (
+            self._call_context_vars.get("direction") == "outbound"
+        )
         if placed_call and not node.is_end:
             agent.llm.register_function(
                 "press_keys",
                 agent.bind_tool(self, self._press_keys),
                 cancel_on_interruption=False,  # the menu talks over us
+                timeout_secs=DTMF_CONFIRM_SECONDS * 2,
             )
         prompt = compose_system_prompt_for_node(
             node=node,

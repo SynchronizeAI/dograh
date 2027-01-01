@@ -32,7 +32,6 @@ ENGINE_OWNED_CONTEXT_KEYS = frozenset(
         "sip_call_id",
         "extracted_variables",
         "nodes_visited",
-        "keys_pressed",
         "agent_visits",
         "agent_transfers",
     }

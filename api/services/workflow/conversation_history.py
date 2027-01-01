@@ -9,11 +9,23 @@ from typing import Any
 from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import LLMContext
 
-# Ends the note that tells the model how long the line has been silent.
-SILENCE_CHOICE = "An empty reply leaves the line quiet."
 _TOOL_RESPONSE_STRIP_KEYS = {"status", "status_code"}
 _TOOL_MESSAGE_MAX_CHARS = 2000
 _TRANSITION_RESPONSE = '{"status": "done"}'
+
+
+class SilenceMessage(dict):
+    """The note that asks the model's turn on silence, keeping its seconds.
+
+    Only role/content are sent to providers. Analysis reads the fact alone.
+    """
+
+    def __init__(self, seconds: int):
+        self.fact = f"Nobody has spoken for {seconds} seconds."
+        super().__init__(
+            role="developer",
+            content=f"{self.fact} An empty reply leaves the line quiet.",
+        )
 
 
 def _build_tool_call_name_lookup(context: LLMContext) -> dict[str, str]:
@@ -120,13 +132,11 @@ def _get_role_and_content(message: Any) -> tuple[str | None, str | None]:
 def _settled_tool_result(message: Any) -> Any:
     """A background tool's final answer can be a developer message: keep it.
 
-    So is how long nobody spoke, without the choice it offered.
+    So is how long nobody spoke, without the choice the note offered.
     """
+    if isinstance(message, SilenceMessage):
+        return {"role": "event", "content": message.fact}
     if isinstance(message, dict) and message.get("role") == "developer":
-        content = str(message.get("content"))
-        if content.endswith(SILENCE_CHOICE):
-            fact = content.removesuffix(SILENCE_CHOICE).rstrip()
-            return {"role": "event", "content": fact}
         payload = async_tool_messages.parse_message(message)
         if payload and payload.status == "finished":
             call_id = payload.tool_call_id

@@ -19,7 +19,6 @@ from pipecat.utils.enums import EndTaskReason
 
 from api.services.pipecat import call_monitor_processor
 from api.services.workflow.conversation_history import (
-    SILENCE_CHOICE,
     build_conversation_history,
     normalize_conversation,
 )
@@ -159,7 +158,7 @@ async def test_extraction_reads_how_long_a_call_that_trailed_off_was_silent():
     fact = f"event: {NOTE} {seconds(note)} seconds."
     history = build_conversation_history(call.context)
     assert fact in history.splitlines()
-    assert SILENCE_CHOICE not in history
+    assert "empty reply" not in history
     # The saved conversation is read again after the call.
     saved = LLMContext(messages=normalize_conversation(call.context))
     assert build_conversation_history(saved) == history

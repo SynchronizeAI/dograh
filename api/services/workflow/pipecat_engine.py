@@ -17,7 +17,9 @@ from typing import (
 )
 
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
+from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.frames.frames import (
+    OutputDTMFUrgentFrame,
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
     CancelFrame,
@@ -784,6 +786,29 @@ class PipecatEngine:
             "retrieve_from_knowledge_base", agent.bind_tool(self, retrieve_kb_func)
         )
 
+    async def _press_keys(self, params: FunctionCallParams) -> None:
+        keys = str(params.arguments.get("keys", ""))
+        try:
+            buttons = [KeypadEntry(key) for key in keys]
+        except ValueError:
+            await params.result_callback({"error": "Only 0-9, * and # are keys."})
+            return
+        # Urgent: the menu talking over us must not drop the keys.
+        await params.llm.push_frame(OutputDTMFUrgentFrame(buttons=buttons))
+        self._gathered_context.setdefault("keys_pressed", []).append(keys)
+        result = {"status": "sent"}
+        greeting = self.get_start_greeting()
+        if greeting and greeting[0] == "text":
+            result["opening"] = greeting[1]
+            result["call"] = (
+                "A recorded menu heard the opening; whoever answers after it has "
+                "not heard who is calling or that the call is recorded."
+            )
+        # Nothing to say until the menu, or whoever follows it, is heard.
+        await params.result_callback(
+            result, properties=FunctionCallResultProperties(run_llm=False)
+        )
+
     async def _perform_variable_extraction_if_needed(
         self,
         node: Optional[Node],
@@ -1134,6 +1159,13 @@ class PipecatEngine:
             await self._register_knowledge_base_function(
                 node.document_uuids, agent=agent
             )
+        placed_call = self._call_context_vars.get("direction") == "outbound"
+        if placed_call and not node.is_end:
+            agent.llm.register_function(
+                "press_keys",
+                agent.bind_tool(self, self._press_keys),
+                cancel_on_interruption=False,  # the menu talks over us
+            )
         prompt = compose_system_prompt_for_node(
             node=node,
             workflow=agent.workflow,
@@ -1146,6 +1178,7 @@ class PipecatEngine:
             node=node,
             custom_tool_manager=manager,
             format_prompt=self._format_prompt,
+            placed_call=placed_call,
         )
         # As in Pipecat Flows, a node's functions replace the previous node's:
         # a handler the new node does not offer can no longer be called.

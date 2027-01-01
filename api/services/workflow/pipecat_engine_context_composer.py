@@ -99,6 +99,7 @@ async def compose_functions_for_node(
     node: "Node",
     custom_tool_manager: Optional["CustomToolManager"],
     format_prompt: Callable[[str], str] = lambda text: text,
+    placed_call: bool = False,
 ) -> list[FunctionSchema]:
     """Compose the function/tool schemas for a workflow node.
 
@@ -133,6 +134,19 @@ async def compose_functions_for_node(
             mcp_tool_filters=getattr(node, "mcp_tool_filters", None),
         )
         functions.extend(custom_tool_schemas)
+
+    # A recorded menu can only answer a call this side placed.
+    if placed_call and not node.is_end:
+        functions.append(
+            get_function_schema(
+                "press_keys",
+                "Press keys on the phone's keypad, for a recorded menu on this call.",
+                properties={
+                    "keys": {"type": "string", "description": "Keys 0-9, * and #."}
+                },
+                required=["keys"],
+            )
+        )
 
     # Transition function schemas
     for outgoing_edge in node.out_edges:

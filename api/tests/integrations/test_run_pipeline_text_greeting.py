@@ -39,6 +39,9 @@ from pipecat.transports.base_transport import TransportParams
 from pipecat.utils.time import time_now_iso8601
 
 from api.enums import CallType, WorkflowRunMode, WorkflowRunState
+from api.schemas.workflow_configurations import (
+    DEFAULT_MAX_USER_IDLE_TIMEOUT_SECONDS,
+)
 from api.services.pipecat.audio_config import create_audio_config
 from api.services.pipecat.processors.answer_supervisor import AnswerSupervisor
 from api.services.pipecat.realtime_feedback_observer import RealtimeFeedbackObserver
@@ -97,7 +100,7 @@ WORKFLOW_DEFINITION = {
 
 # Hard cap on the entire test. Without this, a hung pipeline would keep the
 # pytest worker alive indefinitely (the harness has no pytest-timeout plugin).
-TEST_HARD_TIMEOUT_SECONDS = 25.0
+TEST_HARD_TIMEOUT_SECONDS = 25.0 + DEFAULT_MAX_USER_IDLE_TIMEOUT_SECONDS
 
 
 @pytest.fixture
@@ -281,8 +284,7 @@ async def _run_test_body(
 
             # Now simulate the user replying. SpeechTimeoutUserTurnStopStrategy
             # (default 0.6s) ends the user turn, which triggers an LLM run;
-            # the LLM returns end_call; the transition function moves to the
-            # end node and ends the call.
+            # the LLM returns end_call, choosing the end node.
             await pipeline_task.queue_frame(
                 TranscriptionFrame(
                     text="I want to end the call now please.",
@@ -291,12 +293,14 @@ async def _run_test_body(
                 )
             )
 
-            # Wait for the run to complete.
-            await asyncio.wait_for(run_task, timeout=10.0)
+            # The call ends once the other side has stayed silent.
+            await asyncio.wait_for(
+                run_task, timeout=DEFAULT_MAX_USER_IDLE_TIMEOUT_SECONDS + 10.0
+            )
 
         # Outside the patch ctx so the assertions exercise real DB state.
-        # The first LLM run produces the end_call; the engine then transitions
-        # to the End node and triggers a second generation (which is empty —
+        # The first LLM run produces the end_call, which came without words, so
+        # the engine triggers a second generation (which is empty —
         # mock_steps[1] is unset). What matters is that at least one run
         # happened, i.e. the user transcript actually drove the LLM.
         assert llm.get_current_step() >= 1, (

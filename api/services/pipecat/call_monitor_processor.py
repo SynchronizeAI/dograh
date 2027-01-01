@@ -285,7 +285,7 @@ class CallMonitorProcessor(FrameProcessor):
                 logger.warning("Call idle diagnostics failed")
         # Arm before requesting the turn, including if the agent queue is stuck.
         self.expect_response()
-        self._empty_reply_answers, self._words_over_bot = True, False
+        self._empty_reply_answers = True
         revision = self._revision
         attempt = self._retry_count
 
@@ -369,10 +369,6 @@ class CallMonitorProcessor(FrameProcessor):
             source.add_event_handler("on_before_push_frame", self._watch_tool)
             # A fallback wrapper asks no stand-in to answer a silence.
             source.empty_reply_answers = lambda: self._empty_reply_answers
-            # A person who spoke over the AI is waiting; a silent line is not.
-            source.line_is_silent = lambda: (
-                self._empty_reply_answers and not self._words_over_bot
-            )
         self._sources[source] = enabled
 
     def _source_enabled(self, source: FrameProcessor | None) -> bool:

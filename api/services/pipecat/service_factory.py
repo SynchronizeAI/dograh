@@ -471,7 +471,6 @@ class OpenAILLMService(OpenAISpokenToolCallMixin, BaseOpenAILLMService):
 class DograhOpenAIResponsesLLMService(PromptCacheWarmMixin, OpenAIResponsesLLMService):
     _sent_instruction = None
     empty_reply_answers = staticmethod(lambda: False)  # the call monitor knows
-    line_is_silent = staticmethod(lambda: False)
 
     async def _warm_cache(self, tools):
         with logger.catch(message="OpenAI prompt cache warmup failed"):
@@ -496,11 +495,6 @@ class DograhOpenAIResponsesLLMService(PromptCacheWarmMixin, OpenAIResponsesLLMSe
         if instruction := params.pop("instructions", None):
             prompt = {"role": "developer", "content": instruction}
             params["input"] = [prompt, *params["input"]]
-        # Nobody waits on a silent line, so the model may think before it decides.
-        reasoning = params.get("reasoning", {})
-        if self.line_is_silent() and reasoning.get("effort") in ("none", "minimal"):
-            params["reasoning"] = reasoning | {"effort": "low"}
-            params["include"] = ["reasoning.encrypted_content"]
         return params
 
     def _apply_previous_response_optimization(self, params, full_input):

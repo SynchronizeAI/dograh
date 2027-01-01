@@ -859,27 +859,3 @@ async def test_a_call_ends_after_an_acknowledgement_of_its_goodbye(wrapped):
     assert call.heard == ["네"]
     assert call.model.get_current_step() == 3
     assert context["call_status"] == EndTaskReason.END_CALL.value
-
-
-@pytest.mark.asyncio
-async def test_only_a_silent_line_is_thought_about(wrapped):
-    call = Call(
-        [
-            MockLLMService.create_text_chunks("내일 오전에 방문해도 될까요?"),
-            NOTHING,
-            end_call("네, 들어가세요."),
-        ],
-        wrapped=wrapped,
-    )
-    asked = []
-    generate = call.model.get_chat_completions
-
-    async def record(context):
-        asked.append((call.model.empty_reply_answers(), call.model.line_is_silent()))
-        return await generate(context)
-
-    call.model.get_chat_completions = record
-    await call.run(speaks("네네", lambda call: call.speaking))
-
-    # The opening, words over it (may go unanswered, unthought), then silence.
-    assert asked == [(False, False), (True, False), (True, True)]

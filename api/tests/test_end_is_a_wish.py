@@ -755,8 +755,10 @@ async def test_a_wordless_end_is_asked_once_for_its_last_words_with_the_whole_ca
     [first, last] = [(prompt, tools) for prompt, tools, _ in requests]
     assert first == last and last[0].startswith("talk")
     assert last[1] == ["end_call"]
+    assert "say goodbye" in str(requests[-1][2])
     assert "".join(call.said) == GOODBYE
     assert context["call_status"] == EndTaskReason.END_CALL.value
+    assert context["nodes_visited"] == ["talk", "bye"]
 
 
 @pytest.mark.asyncio

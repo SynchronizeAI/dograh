@@ -1235,7 +1235,7 @@ async def test_voice_does_not_cancel_an_idle_hangup_already_running(response):
         await end_call(*args, **kwargs)
 
     response.engine.end_call_with_reason = end_slowly
-    response.engine.end_wished = True
+    response.engine.end_wished = SimpleNamespace(name="bye")
     await greet(response, 0.1)
     await asyncio.wait_for(ending.wait(), 4)
     before = response.monitor._idle_task.cancelling()

@@ -76,7 +76,6 @@ class CallMonitorProcessor(FrameProcessor):
         on_response_timeout: Callable[[FrameProcessor], None],
         on_user_idle: Callable[[int], Awaitable[None]],
         conversation_enabled: Callable[[], bool],
-        end_wished: Callable[[], bool] = lambda: False,
         response_timeout: float = 35,
         tool_timeout: float = 180,
         max_call_duration_seconds: int = DEFAULT_MAX_CALL_DURATION_SECONDS,
@@ -90,7 +89,6 @@ class CallMonitorProcessor(FrameProcessor):
         self._on_response_timeout = on_response_timeout
         self._on_user_idle = on_user_idle
         self._conversation_enabled = conversation_enabled
-        self._end_wished = end_wished
         self._sources: dict[FrameProcessor, Callable[[], bool]] = {}
         self._response_watch: _ResponseWatch | None = None
         self._deadline: asyncio.TimerHandle | None = None
@@ -223,11 +221,6 @@ class CallMonitorProcessor(FrameProcessor):
             and not self._bot_speaking
             and not self._response_watch
             and not self._playbacks
-            # A call the AI wished to end does not wait for its background tools.
-            and (
-                self._end_wished()
-                or not any(map(self._source_enabled, self._background_tools.values()))
-            )
             and self.user_aggregator is not None
             and self.user_idle_timeout > 0
         )
@@ -444,12 +437,10 @@ class CallMonitorProcessor(FrameProcessor):
     ) -> None:
         """A background tool is not a reply the agent owes.
 
-        It leaves the response's tool budget. While it is open the caller is
-        still waiting for it, so they are not asked whether they are there.
+        It leaves the response's tool budget, and the line's silence is told
+        while it is open.
         """
         self._background_tools[frame.tool_call_id] = source
-        if self._deadline_kind == "idle":
-            self._cancel_deadline()
         watch = self._response_watch
         if not watch or frame.tool_call_id not in watch.tools:
             return
@@ -464,6 +455,7 @@ class CallMonitorProcessor(FrameProcessor):
         elif not watch.awaiting_generation:
             self.cancel()
             self._waiting_for_user = True
+            self._arm_idle()
 
     def _background_settled(
         self,

@@ -251,3 +251,78 @@ async def test_an_empty_answer_to_speech_after_a_silence_is_still_a_failure():
 
     assert call.llm.fallback_metrics["started"] == 1
     assert "여기 있어요." in "".join(call.said)
+
+
+def ask_lookup(words):
+    """The model asks someone outside the call, in the background."""
+    call = {"function_name": "lookup", "arguments": {}, "tool_call_id": "l1"}
+    if words:
+        return MockLLMService.create_mixed_chunks(text=words, **call)
+    return MockLLMService.create_function_call_chunks(**call)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words", ["", "찾아볼게요."], ids=["tool_only", "with_words"])
+async def test_silence_is_told_while_a_question_is_open(words):
+    quiet = [text("")] * 3
+    call = scripted(
+        [text(OPENING), ask_lookup(words), *quiet, text("금요일이래요."), end_call()],
+        wrapped=True,
+    )
+
+    async def falls_silent(call):
+        await call.until(lambda: call.said and not call.speaking)
+        await call.hears("주차 되나요")
+        await call.until(lambda: len(call.asked) == 5)
+        await asyncio.sleep(0.2)
+        call.looked_up.set()
+
+    context = await call.run(falls_silent)
+
+    waited = [seconds(note) for note in notes(call.asked[4])]
+    assert waited == [waited[0], waited[0] + 1, waited[0] + 2]
+    assert "금요일이래요." in "".join(call.said)
+    assert "friday" in str(call.asked[5])
+    assert context["call_status"] == EndTaskReason.END_CALL.value
+
+
+@pytest.mark.asyncio
+async def test_an_answer_during_the_silent_turn_is_told():
+    call = scripted(
+        [text(OPENING), ask_lookup(""), text(""), text("금요일이래요."), end_call()],
+        wrapped=True,
+    )
+    record = call.model.get_chat_completions
+
+    async def answer_meanwhile(context):
+        if len(call.asked) == 2:  # the turn silence asked for is on its way
+            call.looked_up.set()
+            await asyncio.sleep(0.1)
+        return await record(context)
+
+    call.model.get_chat_completions = answer_meanwhile
+
+    async def falls_silent(call):
+        await call.until(lambda: call.said and not call.speaking)
+        await call.hears("주차 되나요")
+
+    await call.run(falls_silent)
+
+    assert "금요일이래요." in "".join(call.said)
+
+
+@pytest.mark.asyncio
+async def test_the_model_can_end_the_call_with_a_question_open():
+    call = scripted(
+        [text(OPENING), ask_lookup(""), end_call("다시 연락드릴게요.")], wrapped=True
+    )
+
+    async def falls_silent(call):
+        await call.until(lambda: call.said and not call.speaking)
+        await call.hears("주차 되나요")
+
+    context = await call.run(falls_silent)
+
+    assert "".join(call.said).endswith("다시 연락드릴게요.")
+    assert context["call_status"] == EndTaskReason.END_CALL.value
+    assert not call.looked_up.is_set()

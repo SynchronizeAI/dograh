@@ -547,31 +547,24 @@ async def test_only_a_foreground_tool_counts_towards_the_tool_budget(ask, backgr
 
 
 @pytest.mark.asyncio
-async def test_a_silent_caller_is_left_alone_while_a_background_tool_is_open(ask):
+async def test_silence_is_told_while_a_background_tool_is_open(ask):
     monitor = _watch_call(ask)
     answer = _register_slow(ask, True)
 
     await ask.llm.run_function_calls([call(ask.engine, "slow")])
     await _until(lambda: len(ask.frames) >= 2)
     _talk(monitor, ask.llm, "one moment")
-    await asyncio.sleep(0.2)
 
-    monitor._on_user_idle.assert_not_awaited()
+    await _until(lambda: monitor._on_user_idle.await_count)
     monitor._on_response_timeout.assert_not_called()
-
     answer.set()
     await _until(lambda: _results(ask))
-    monitor.on_response_started(ask.llm, "the answer")
-    monitor.on_playback_expected("the answer")
-    monitor.on_output("the answer")
-    monitor.on_playback_finished("the answer")
-    monitor.on_speech_finished("the answer", PlaybackOutcome.PLAYED)
-    await _until(lambda: monitor._on_user_idle.await_count)
 
 
 @pytest.mark.asyncio
 async def test_the_reply_to_a_background_answer_is_owed(ask):
     monitor = _watch_call(ask)
+    monitor.user_idle_timeout = 30  # a turn on silence would owe a reply too
     answer = _register_slow(ask, True)
 
     await ask.llm.run_function_calls([call(ask.engine, "slow")])

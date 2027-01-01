@@ -139,7 +139,7 @@ async def compose_functions_for_node(
         functions.append(
             get_function_schema(
                 "press_keys",
-                "Press keys on the phone's keypad, for a recorded menu on this call.",
+                "Press keys on this call's phone keypad.",
                 properties={
                     "keys": {"type": "string", "description": "Keys 0-9, * and #."}
                 },

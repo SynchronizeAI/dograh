@@ -801,12 +801,12 @@ class PipecatEngine:
             await params.result_callback({"status": "not_sent", "error": error})
             return
         result = {"status": "sent"}
-        greeting = self.get_start_greeting()
-        if greeting and greeting[0] == "text":
-            result["opening"] = greeting[1]
+        if greeting := self.get_start_greeting():
+            if greeting[0] == "text":
+                result["opening"] = greeting[1]
             result["call"] = (
-                "The opening was said before the keys were pressed; whoever answers "
-                "after them has not heard it."
+                "The opening was said before these keys; whoever answers after them "
+                "has not heard who is calling or that the call is recorded."
             )
         # Nothing to say until the menu, or whoever follows it, is heard.
         await params.result_callback(
@@ -1163,9 +1163,9 @@ class PipecatEngine:
             await self._register_knowledge_base_function(
                 node.document_uuids, agent=agent
             )
-        # Whoever placed the call says whether its line can press keys.
+        # Placed calls only, on a line that can press keys and confirm it.
         can_press = getattr(self._transport_output, "sends_dtmf", False) and (
-            str(self._call_context_vars.get("can_press_keys")).lower() == "true"
+            self._call_context_vars.get("direction") == "outbound"
         )
         if can_press and not node.is_end:
             agent.llm.register_function(

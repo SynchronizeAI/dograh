@@ -1538,3 +1538,37 @@ async def test_async_tool_result_stops_waiting_lines(
         assert not line_speech[0].done
     await asyncio.sleep(0.04)
     assert queued == ([] if lead_in else ["Checking."])
+
+
+@pytest.mark.asyncio
+async def test_a_tool_call_that_fails_before_it_runs_goes_to_the_backup(
+    harness, monkeypatch
+):
+    backup = Stream(chunk("backup"))
+    install_streams(harness, monkeypatch, Stream(), backup)
+    primary = harness.llm.primary
+    original_queue_frame = primary.queue_frame
+
+    async def announce_then_fail(frame, *args, **kwargs):
+        if not isinstance(frame, LLMContextFrame):
+            return await original_queue_frame(frame, *args, **kwargs)
+        await primary.push_frame(
+            MetricsFrame(
+                data=[
+                    TTFATMetricsData(
+                        processor="AnthropicLLMService",
+                        model=PRIMARY,
+                        ttfb=0.01,
+                        ttfat=0.02,
+                        thinking_time=0.01,
+                    )
+                ]
+            )
+        )
+        await asyncio.sleep(harness.llm._fallback_after_secs * 2)
+        assert not backup.started.is_set()
+        raise RuntimeError("stream lost inside the call")
+
+    monkeypatch.setattr(primary, "queue_frame", announce_then_fail)
+
+    assert await generate(harness) == ["backup"]

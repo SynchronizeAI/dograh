@@ -215,6 +215,11 @@ class TestUserIdleHandler:
         - TTS duration exceeding idle timeout doesn't cause false idle triggers
         - Pipeline completes all 4 LLM steps
         """
+        # An end that hears nothing more: a wished end would end on the very
+        # idle handler this test replaces.
+        end = three_node_workflow_no_variable_extraction.nodes
+        next(node for node in end.values() if node.is_end).ends_at_once = True
+
         user_idle_timeout = 0.8
 
         mock_steps = [

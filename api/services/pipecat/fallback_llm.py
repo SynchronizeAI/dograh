@@ -82,6 +82,7 @@ class _Race:
     winner: _Attempt | None = None
     interrupted: bool = False
     superseded: bool = False
+    silence_asked: bool = False  # saying nothing is then an answer
     speculation_verdict: asyncio.Future[bool] | None = None
 
 
@@ -122,6 +123,7 @@ class FallbackLLMProcessor(LLMService):
             raise ValueError("Fallback children must use enable_direct_mode=True")
         super().__init__(settings=primary._settings)
         self.primary = primary
+        self.silence_asked = lambda: False  # the call monitor knows
         self._services = services
         self._first_output_timeout_secs = first_output_timeout_secs
         self._fallback_metrics = {"started": 0, "won": 0}
@@ -310,6 +312,8 @@ class FallbackLLMProcessor(LLMService):
         if race.interrupted and asyncio.current_task() is attempt.task:
             return
         if isinstance(frame, ErrorFrame):
+            if race.silence_asked and frame.metadata.get("dograh_completed_empty"):
+                return  # the answer to silence, not a failure
             attempt.error = frame
             race.changed.set()
             if race.winner is not attempt:
@@ -344,8 +348,13 @@ class FallbackLLMProcessor(LLMService):
         ) or isinstance(frame, AssistantImageRawFrame):
             self._choose(attempt)
         if isinstance(frame, MetricsFrame):
-            if any(isinstance(data, TTFATMetricsData) for data in frame.data):
-                self._choose(attempt)
+            if asyncio.current_task() is attempt.task and any(
+                isinstance(data, TTFATMetricsData) for data in frame.data
+            ):
+                # A model starting on its answer, a tool call included, is not
+                # slow. It has answered once something is said or a tool runs.
+                attempt.first_output = time.monotonic() - race.started
+                race.changed.set()
             # Include the backup's wait, but exclude speculative lead time once
             # the turn is committed. Non-speculative races keep their origin.
             metrics_started = (
@@ -387,7 +396,7 @@ class FallbackLLMProcessor(LLMService):
             or asyncio.current_task() is not attempt.task
         ):
             return
-        attempt.first_output = time.monotonic() - race.started
+        attempt.first_output = attempt.first_output or time.monotonic() - race.started
         race.winner = attempt
         if attempt.deadline:
             attempt.deadline.reschedule(None)
@@ -463,10 +472,18 @@ class FallbackLLMProcessor(LLMService):
                 self._emit(attempt.error, FrameDirection.UPSTREAM, attempt)
         finally:
             attempt.done = True
-            if attempt.race.winner is None and attempt.error is None:
+            silent = attempt.race.winner is None and attempt.error is None
+            if silent and attempt.race.silence_asked and not attempt.cancelled:
+                attempt.deadline = None  # its block is already left
+                self._choose(attempt)
+                if attempt.race.winner is attempt:
+                    self._emit(LLMFullResponseEndFrame(), FrameDirection.DOWNSTREAM)
+            elif silent:
                 attempt.error = ErrorFrame(
                     error="LLM completed without answer output", processor=self
                 )
+                # The model did complete; the call monitor tells it from a failure.
+                attempt.error.metadata["dograh_completed_empty"] = True
             attempt.race.changed.set()
             _attempt.reset(token)
 
@@ -513,7 +530,7 @@ class FallbackLLMProcessor(LLMService):
             # Its deferred transition must still be retired just as it would
             # be by LLMService._begin_tool_response on a single service.
             service._discard_pending_node_transition_calls("new_context")
-        race = _Race(speculative=is_speculative)
+        race = _Race(speculative=is_speculative, silence_asked=self.silence_asked())
         if self._speculation_gate.is_speculating:
             race.speculation_verdict = asyncio.get_running_loop().create_future()
         # Speculation buys the primary time, not an earlier backup request.
@@ -543,6 +560,7 @@ class FallbackLLMProcessor(LLMService):
                     and slow_index not in launched
                     and not primary.done
                     and primary.error is None
+                    and primary.first_output is None
                     and self._fallback_after_secs is not None
                     and race.hedge_started is not None
                 ):

@@ -32,7 +32,6 @@ from api.services.observability.active_calls import (
 )
 from api.services.pipecat.agent_bridge import AgentBridgeProcessor
 from api.services.pipecat.agent_generation_processor import AgentGenerationProcessor
-from api.services.pipecat.backchannel_monitor import BackchannelMonitorProcessor
 from api.services.pipecat.agent_runtime_factory import (
     AgentGenerationCallbacks,
     AgentRuntimeFactory,
@@ -270,7 +269,6 @@ def _create_non_realtime_user_turn_start_strategies(
             {
                 "ack_tokens": ACKNOWLEDGEMENT_TOKENS,
                 "interrupt_tokens": INTERRUPTION_TOKENS,
-                "ignore_filler_only": True,
             }
             if run_configs.get("turn_start_ack_filter", False)
             else {}
@@ -908,6 +906,9 @@ async def _run_pipeline_impl(
     if hasattr(call_direction, "value"):
         call_direction = call_direction.value
     call_direction = call_direction or merged_call_context_vars.get("direction")
+    # One workflow serves both directions; a delayed start is for placed calls.
+    if start_node and call_direction == "inbound":
+        start_node.delayed_start = False
     pre_call_fetch_task = start_pre_call_fetch(
         start_node,
         call_direction,
@@ -1080,13 +1081,6 @@ async def _run_pipeline_impl(
         context_compaction_enabled=context_compaction_enabled,
         call_dispositions=call_dispositions,
         closing_message=run_configs.get("closing_message"),
-        idle_reminder_language=(
-            getattr(getattr(user_config, "realtime", None), "language", None)
-            if is_realtime
-            else None
-        )
-        or getattr(getattr(user_config, "tts", None), "language", None)
-        or getattr(getattr(user_config, "stt", None), "language", None),
         # Voice calls hand final extraction to the completion worker after hangup.
         defer_final_extraction=True,
     )
@@ -1233,6 +1227,9 @@ async def _run_pipeline_impl(
     user_context_aggregator.add_event_handler(
         "on_user_turn_started", engine._interrupt_tool_waiting_speech
     )
+    assistant_context_aggregator.add_event_handler(
+        "on_assistant_turn_stopped", engine.tell_unheard
+    )
 
     pipeline_metrics_aggregator = PipelineMetricsAggregator()
 
@@ -1299,31 +1296,6 @@ async def _run_pipeline_impl(
             caller_audio_hold=caller_audio_hold,
         )
     else:
-        # A caller monologue that runs long gets one quiet acknowledgment
-        # through the call's own speech lane. Realtime calls speak in the
-        # provider's own voice, so only the cascade wires the monitor.
-        def backchannel_can_queue():
-            agent = engine.active_agent
-            return agent is not None and engine.agent_can_act(agent)
-
-        backchannel_monitor = BackchannelMonitorProcessor(
-            speak=lambda text: engine.queue_speech(
-                text,
-                mute_user=False,
-                interrupt_on_user_speech=False,
-                can_queue=backchannel_can_queue,
-            ),
-            # Answer sensing covers voicemail and IVR greetings: a machine
-            # talking is not a caller monologue to acknowledge.
-            speech_busy=lambda: bool(engine.speech_playback.pending)
-            or engine._bot_is_speaking
-            or bool(
-                engine.answer_supervisor and engine.answer_supervisor.blocks_workflow
-            ),
-            language=getattr(getattr(user_config, "tts", None), "language", None)
-            or getattr(getattr(user_config, "stt", None), "language", None),
-        )
-
         pipeline = build_pipeline(
             transport,
             stt,
@@ -1332,7 +1304,6 @@ async def _run_pipeline_impl(
             assistant_context_aggregator,
             call_monitor_processor,
             [
-                backchannel_monitor,
                 AgentBridgeProcessor(
                     bus=worker_runner.bus,
                     worker_name=call_worker_name,

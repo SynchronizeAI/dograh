@@ -46,6 +46,9 @@ class PreCallFetchResult:
     # the recognizer's alone, so no call variable and nothing kept with the run.
     speech_terms: Any = None
     speech_general: dict[str, str] = field(default_factory=dict)
+    # Sync fork: Dograh builds a call's tools only from each node's fixed `tool_uuids`,
+    # so the hook cannot say which of them do not apply to this call. These names are those.
+    unavailable_tools: list[str] = field(default_factory=list)
     outcome: str = "unavailable"
     elapsed_ms: int = 0
 
@@ -226,7 +229,11 @@ async def execute_pre_call_fetch_result(
                     f"Pre-call fetch: success ({response.status_code}), "
                     f"initial_context keys: {list(initial_context_vars.keys())}"
                 )
+                unavailable = _extract_beside_context(response_data, "unavailable_tools")
                 return _result(
+                    unavailable_tools=[n for n in unavailable if isinstance(n, str)]
+                    if isinstance(unavailable, list)
+                    else [],
                     initial_context=initial_context_vars,
                     model_overrides=_extract_beside_context(
                         response_data, "model_overrides"

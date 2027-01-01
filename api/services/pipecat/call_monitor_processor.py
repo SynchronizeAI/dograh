@@ -13,17 +13,24 @@ from pipecat.frames.frames import (
     BotSpeakingFrame,
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
+    ErrorFrame,
     Frame,
     FunctionCallCancelFrame,
     FunctionCallInProgressFrame,
     FunctionCallResultFrame,
     FunctionCallsStartedFrame,
     HeartbeatFrame,
+    LLMFullResponseEndFrame,
+    LLMTextFrame,
     StartFrame,
+    UserMuteStartedFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
+    VADUserStartedSpeakingFrame,
+    VADUserStoppedSpeakingFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.utils.text.alnum_utils import has_alnum
 
 
 @dataclass
@@ -38,6 +45,9 @@ class _ResponseWatch:
     awaiting_generation: bool = False
     awaiting_tool_response: bool = False
     latest_scope: str | None = None
+    # Of the latest generation: it said something; it did not complete.
+    worded: bool = False
+    failed: bool = False
     scopes: set[str] = field(default_factory=set)
     audible_scopes: set[str] = field(default_factory=set)
     finished_scopes: set[str] = field(default_factory=set)
@@ -56,8 +66,7 @@ class CallMonitorProcessor(FrameProcessor):
     180-second budget, and the call's hard duration limit stays independent.
     Conversation monitoring starts on activation; the hard duration limit runs
     from pipeline startup. Timers run outside frame processing so a stalled
-    agent cannot stall them. After the greeting, idle waits are capped at three
-    seconds until the caller speaks, then use the workflow's configured timeout.
+    agent cannot stall them. The caller is not idle while local VAD hears them.
     """
 
     def __init__(
@@ -67,7 +76,6 @@ class CallMonitorProcessor(FrameProcessor):
         on_response_timeout: Callable[[FrameProcessor], None],
         on_user_idle: Callable[[int], Awaitable[None]],
         conversation_enabled: Callable[[], bool],
-        greeting_finished: Callable[[], bool] = lambda: False,
         response_timeout: float = 35,
         tool_timeout: float = 180,
         max_call_duration_seconds: int = DEFAULT_MAX_CALL_DURATION_SECONDS,
@@ -81,8 +89,6 @@ class CallMonitorProcessor(FrameProcessor):
         self._on_response_timeout = on_response_timeout
         self._on_user_idle = on_user_idle
         self._conversation_enabled = conversation_enabled
-        self._greeting_finished = greeting_finished
-        self._user_spoke_after_greeting = False
         self._sources: dict[FrameProcessor, Callable[[], bool]] = {}
         self._response_watch: _ResponseWatch | None = None
         self._deadline: asyncio.TimerHandle | None = None
@@ -93,7 +99,10 @@ class CallMonitorProcessor(FrameProcessor):
         self._total_idle_events = 0
         self.on_idle_diagnostic: Callable[..., None] | None = None
         self._waiting_for_user = False
+        self._silence_asked = False  # nobody has spoken or asked since silence did
+        self.quiet_since: float | None = None  # either side's last words
         self._user_turn_active = False
+        self._voice_active = False
         self._response_during_user_turn = False
         self._bot_speaking = False
         self.user_aggregator = None
@@ -133,12 +142,10 @@ class CallMonitorProcessor(FrameProcessor):
             self.user_aggregator = None
 
     def _user_started(self, _aggregator=None, *_args) -> None:
-        if self._greeting_finished():
-            self._user_spoke_after_greeting = True
         if not self._user_turn_active:
             self._response_during_user_turn = False
         self._user_turn_active = True
-        self._waiting_for_user = False
+        self._silence_asked = self._waiting_for_user = False
         self._retry_count = 0
         # Only an accepted interruption cancels an outstanding bot response.
         if self._deadline_kind == "idle":
@@ -152,10 +159,6 @@ class CallMonitorProcessor(FrameProcessor):
         # frames. Only the first stop ends this turn; its duplicate cannot
         # create another response expectation after fast playback completes.
         if was_active:
-            # Also count a turn that began during the greeting and continued
-            # past its playback (or interrupted it).
-            if self._greeting_finished():
-                self._user_spoke_after_greeting = True
             self._confirm_user_response()
         self._arm_idle()
 
@@ -214,10 +217,10 @@ class CallMonitorProcessor(FrameProcessor):
             and self._conversation_enabled()
             and self._waiting_for_user
             and not user_active
+            and not self._voice_active
             and not self._bot_speaking
             and not self._response_watch
             and not self._playbacks
-            and not any(map(self._source_enabled, self._background_tools.values()))
             and self.user_aggregator is not None
             and self.user_idle_timeout > 0
         )
@@ -238,11 +241,8 @@ class CallMonitorProcessor(FrameProcessor):
             return
         self._cancel_deadline()
         self._deadline_kind = "idle"
-        timeout = self.user_idle_timeout
-        if not self._user_spoke_after_greeting and self._greeting_finished():
-            timeout = min(timeout, 3.0)
         self._deadline = asyncio.get_running_loop().call_later(
-            timeout, self._idle_expired, self._revision
+            self.user_idle_timeout, self._idle_expired, self._revision
         )
 
     def _idle_expired(self, revision: int) -> None:
@@ -261,7 +261,9 @@ class CallMonitorProcessor(FrameProcessor):
                 )
             except Exception:
                 logger.warning("Call idle diagnostics failed")
-        # The idle callback owns its engine speech; it does not request an LLM turn.
+        # Arm before requesting the turn, including if the agent queue is stuck.
+        self.expect_response()
+        self._silence_asked = True
         revision = self._revision
         attempt = self._retry_count
 
@@ -275,10 +277,14 @@ class CallMonitorProcessor(FrameProcessor):
             try:
                 await self._on_user_idle(attempt)
             except Exception:
-                logger.exception("Could not request the call's idle reminder")
+                logger.exception("Could not request the model's turn on silence")
                 # The already-armed response deadline still bounds this failure.
 
         self._idle_task = asyncio.create_task(notify(), name="call-user-idle")
+
+    def seconds_quiet(self) -> int:
+        """Since either side last spoke, or since the call started."""
+        return round(time.monotonic() - (self.quiet_since or self._start_time))
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
@@ -290,6 +296,15 @@ class CallMonitorProcessor(FrameProcessor):
             self._user_started()
         elif isinstance(frame, UserStoppedSpeakingFrame):
             self._user_stopped()
+        elif isinstance(frame, VADUserStartedSpeakingFrame):
+            # Voice holds the silence window; it is not yet a reply.
+            self._voice_active = True
+            if self._deadline_kind == "idle":
+                self._cancel_deadline()
+        # A muted caller's VAD stop is suppressed, so muting ends the voice too.
+        elif isinstance(frame, (VADUserStoppedSpeakingFrame, UserMuteStartedFrame)):
+            self._voice_active = False
+            self._arm_idle()
         elif isinstance(frame, (BotStartedSpeakingFrame, BotSpeakingFrame)):
             self._bot_speaking = True
             if self._deadline_kind == "idle":
@@ -298,6 +313,7 @@ class CallMonitorProcessor(FrameProcessor):
             # output, renews the response deadline; a start alone cannot.
         elif isinstance(frame, BotStoppedSpeakingFrame):
             self._bot_speaking = False
+            self.quiet_since = time.monotonic()
             self._waiting_for_user = True
             # A transport pause is not completion of pending generation/tools.
             self._arm_idle()
@@ -329,6 +345,8 @@ class CallMonitorProcessor(FrameProcessor):
             return
         if source not in self._sources:
             source.add_event_handler("on_before_push_frame", self._watch_tool)
+            # A fallback wrapper asks no stand-in to answer a silence.
+            source.silence_asked = lambda: self._silence_asked
         self._sources[source] = enabled
 
     def _source_enabled(self, source: FrameProcessor | None) -> bool:
@@ -353,6 +371,7 @@ class CallMonitorProcessor(FrameProcessor):
         source = source if source is not None else self._response_source()
         if not self._source_enabled(source):
             return
+        self._silence_asked = False
         watch = self._start_response(source, confirmed=True)
         watch.awaiting_generation = True
 
@@ -418,12 +437,10 @@ class CallMonitorProcessor(FrameProcessor):
     ) -> None:
         """A background tool is not a reply the agent owes.
 
-        It leaves the response's tool budget. While it is open the caller is
-        still waiting for it, so they are not asked whether they are there.
+        It leaves the response's tool budget, and the line's silence is told
+        while it is open.
         """
         self._background_tools[frame.tool_call_id] = source
-        if self._deadline_kind == "idle":
-            self._cancel_deadline()
         watch = self._response_watch
         if not watch or frame.tool_call_id not in watch.tools:
             return
@@ -438,6 +455,7 @@ class CallMonitorProcessor(FrameProcessor):
         elif not watch.awaiting_generation:
             self.cancel()
             self._waiting_for_user = True
+            self._arm_idle()
 
     def _background_settled(
         self,
@@ -453,6 +471,7 @@ class CallMonitorProcessor(FrameProcessor):
                 run_llm = frame.properties.run_llm
             owed = bool(frame.result) and run_llm is not False
         if owed and self._source_enabled(source):
+            self._silence_asked = False
             watch = self._start_response(source, confirmed=not self._user_turn_active)
             watch.awaiting_generation = True
 
@@ -480,7 +499,17 @@ class CallMonitorProcessor(FrameProcessor):
         watch = self._response_watch
         if not watch or watch.source is not source:
             return
-        if isinstance(frame, FunctionCallsStartedFrame):
+        if isinstance(frame, LLMTextFrame):
+            watch.worded = watch.worded or has_alnum(frame.text)
+        elif (
+            isinstance(frame, ErrorFrame)
+            and not frame.metadata.get("dograh_completed_empty")
+        ) or (
+            isinstance(frame, LLMFullResponseEndFrame)
+            and frame.metadata.get("dograh_response_outcome")
+        ):
+            watch.failed = True
+        elif isinstance(frame, FunctionCallsStartedFrame):
             new_ids = {call.tool_call_id for call in frame.function_calls} - watch.tools
             if new_ids:
                 if not watch.tools:
@@ -526,6 +555,7 @@ class CallMonitorProcessor(FrameProcessor):
         watch = self._start_response(source, confirmed=not self._user_turn_active)
         watch.scopes.add(speech_id)
         watch.latest_scope = speech_id
+        watch.worded = watch.failed = False
         watch.awaiting_generation = False
         if not watch.tools:
             watch.awaiting_tool_response = False
@@ -579,10 +609,24 @@ class CallMonitorProcessor(FrameProcessor):
         self._complete_response(watch)
 
     def _complete_response(self, watch: _ResponseWatch) -> None:
+        answered = (
+            watch.latest_scope in watch.audible_scopes
+            and watch.latest_scope in watch.finished_scopes
+        )
+        # Nothing to say is an answer too: a generation that completed empty,
+        # or a tool that asked for none. The silence wait then ends the call if
+        # it has to; without one, only the response deadline can.
+        if not answered and self.user_idle_timeout > 0:
+            answered = (
+                not self._playbacks
+                if watch.latest_scope is None
+                else watch.latest_scope in watch.finished_scopes
+                and not watch.worded
+                and not watch.failed
+            )
         if (
             watch.confirmed
-            and watch.latest_scope in watch.audible_scopes
-            and watch.latest_scope in watch.finished_scopes
+            and answered
             and not watch.tools
             and not watch.awaiting_generation
             and not watch.awaiting_tool_response
@@ -590,8 +634,8 @@ class CallMonitorProcessor(FrameProcessor):
             self.cancel()
             self._waiting_for_user = True
             self._arm_idle()
-        # Empty and tool-only generations keep the deadline until their
-        # continuation actually reaches output.
+        # Otherwise empty and tool-only generations keep the deadline until
+        # their continuation actually reaches output.
 
     def on_playback_cancelled(self, outcome: PlaybackOutcome) -> None:
         self._bot_speaking = False

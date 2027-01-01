@@ -134,6 +134,7 @@ def mock_engine():
     engine._workflow_run_id = 1
     engine._call_context_vars = {"customer_name": "John Doe"}
     engine._organization_id = None
+    engine._gathered_context = {}
     engine._get_organization_id = PipecatEngine._get_organization_id.__get__(engine)
     engine.active_agent.llm = Mock()
     engine.active_agent.llm.register_function = Mock()

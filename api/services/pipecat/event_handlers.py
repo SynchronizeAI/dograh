@@ -178,6 +178,8 @@ def register_event_handlers(
                 f"{list(fetched.initial_context.keys())}"
             )
         engine.record_context({"pre_call_fetch_outcome": fetched.outcome})
+        if fetched.unavailable_tools:
+            engine.record_context({"unavailable_tools": fetched.unavailable_tools})
         terms = fetched.speech_terms
         terms = terms.split(",") if isinstance(terms, str) else terms
         keyterms = [

@@ -38,8 +38,12 @@ from pipecat.tests.mock_transport import MockTransport
 from pipecat.transports.base_transport import TransportParams
 from pipecat.utils.time import time_now_iso8601
 
-from api.enums import WorkflowRunMode, WorkflowRunState
+from api.enums import CallType, WorkflowRunMode, WorkflowRunState
+from api.schemas.workflow_configurations import (
+    DEFAULT_MAX_USER_IDLE_TIMEOUT_SECONDS,
+)
 from api.services.pipecat.audio_config import create_audio_config
+from api.services.pipecat.processors.answer_supervisor import AnswerSupervisor
 from api.services.pipecat.realtime_feedback_observer import RealtimeFeedbackObserver
 from api.services.pipecat.run_pipeline import _run_pipeline
 from api.services.pipecat.worker_runner import wait_for_pipeline_worker_started
@@ -96,7 +100,7 @@ WORKFLOW_DEFINITION = {
 
 # Hard cap on the entire test. Without this, a hung pipeline would keep the
 # pytest worker alive indefinitely (the harness has no pytest-timeout plugin).
-TEST_HARD_TIMEOUT_SECONDS = 25.0
+TEST_HARD_TIMEOUT_SECONDS = 25.0 + DEFAULT_MAX_USER_IDLE_TIMEOUT_SECONDS
 
 
 @pytest.fixture
@@ -280,8 +284,7 @@ async def _run_test_body(
 
             # Now simulate the user replying. SpeechTimeoutUserTurnStopStrategy
             # (default 0.6s) ends the user turn, which triggers an LLM run;
-            # the LLM returns end_call; the transition function moves to the
-            # end node and ends the call.
+            # the LLM returns end_call, choosing the end node.
             await pipeline_task.queue_frame(
                 TranscriptionFrame(
                     text="I want to end the call now please.",
@@ -290,12 +293,14 @@ async def _run_test_body(
                 )
             )
 
-            # Wait for the run to complete.
-            await asyncio.wait_for(run_task, timeout=10.0)
+            # The call ends once the other side has stayed silent.
+            await asyncio.wait_for(
+                run_task, timeout=DEFAULT_MAX_USER_IDLE_TIMEOUT_SECONDS + 10.0
+            )
 
         # Outside the patch ctx so the assertions exercise real DB state.
-        # The first LLM run produces the end_call; the engine then transitions
-        # to the End node and triggers a second generation (which is empty —
+        # The first LLM run produces the end_call, which came without words, so
+        # the engine triggers a second generation (which is empty —
         # mock_steps[1] is unset). What matters is that at least one run
         # happened, i.e. the user transcript actually drove the LLM.
         assert llm.get_current_step() >= 1, (
@@ -455,3 +460,59 @@ async def test_delayed_greeting_waits_until_the_other_side_stops_talking(
             if captured_task:
                 await captured_task[0].cancel()
             await asyncio.wait_for(run_task, 30)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "call_type,window_ms", [(CallType.OUTBOUND, 2000), (CallType.INBOUND, 0)]
+)
+async def test_the_delayed_start_is_for_placed_calls_only(
+    placed_call_setup, async_session, call_type, window_ms
+):
+    workflow_run, user, workflow = placed_call_setup
+    workflow_run.call_type = call_type.value
+    await async_session.commit()
+    captured_task: list = []
+    windows: list[int] = []
+
+    def supervisor(config, **kwargs):
+        windows.append(config.listening_window_ms)
+        return AnswerSupervisor(config, **kwargs)
+
+    with (
+        patch_run_pipeline_externals(
+            captured_task,
+            llm=MockLLMService(mock_steps=[]),
+            tts=MockTTSService(mock_audio_duration_ms=50, frame_delay=0),
+        ),
+        patch(
+            "api.services.pipecat.run_pipeline.AnswerSupervisor",
+            side_effect=supervisor,
+        ),
+        patch(
+            "api.services.pipecat.run_pipeline.get_ws_sender", return_value=AsyncMock()
+        ),
+    ):
+        run_task = asyncio.create_task(
+            _run_pipeline(
+                transport=MockTransport(
+                    TransportParams(audio_in_enabled=True, audio_out_enabled=True)
+                ),
+                workflow_id=workflow.id,
+                workflow_run_id=workflow_run.id,
+                user_id=user.id,
+                audio_config=create_audio_config(WorkflowRunMode.SMALLWEBRTC.value),
+                user_provider_id=user.provider_id,
+            )
+        )
+        try:
+            assert await _wait_for(lambda: bool(captured_task), timeout=30.0)
+            await wait_for_pipeline_worker_started(
+                captured_task[0], timeout=30.0, run_task=run_task
+            )
+        finally:
+            if captured_task:
+                await captured_task[0].cancel()
+            await asyncio.wait_for(run_task, 30)
+
+    assert windows == [window_ms]

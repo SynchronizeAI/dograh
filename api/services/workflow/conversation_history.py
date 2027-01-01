@@ -6,11 +6,26 @@ import json
 from copy import deepcopy
 from typing import Any
 
+from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import LLMContext
 
 _TOOL_RESPONSE_STRIP_KEYS = {"status", "status_code"}
 _TOOL_MESSAGE_MAX_CHARS = 2000
 _TRANSITION_RESPONSE = '{"status": "done"}'
+
+
+class SilenceMessage(dict):
+    """The note that asks the model's turn on silence, keeping its seconds.
+
+    Only role/content are sent to providers. Analysis reads the fact alone.
+    """
+
+    def __init__(self, seconds: int):
+        self.fact = f"Nobody has spoken for {seconds} seconds."
+        super().__init__(
+            role="developer",
+            content=f"{self.fact} An empty reply leaves the line quiet.",
+        )
 
 
 def _build_tool_call_name_lookup(context: LLMContext) -> dict[str, str]:
@@ -114,12 +129,27 @@ def _get_role_and_content(message: Any) -> tuple[str | None, str | None]:
     return normalized_role, " ".join(texts) if texts else None
 
 
+def _settled_tool_result(message: Any) -> Any:
+    """A background tool's final answer can be a developer message: keep it.
+
+    So is how long nobody spoke, without the choice the note offered.
+    """
+    if isinstance(message, SilenceMessage):
+        return {"role": "event", "content": message.fact}
+    if isinstance(message, dict) and message.get("role") == "developer":
+        payload = async_tool_messages.parse_message(message)
+        if payload and payload.status == "finished":
+            call_id = payload.tool_call_id
+            return {"role": "tool", "tool_call_id": call_id, "content": payload.result}
+    return message
+
+
 def normalize_conversation(context: LLMContext) -> list[dict]:
     """Snapshot the text and tool messages used by out-of-band analysis."""
     messages = []
-    for message in context.messages:
+    for message in map(_settled_tool_result, context.messages):
         role, content = _get_role_and_content(message)
-        if role not in ("user", "assistant", "tool"):
+        if role not in ("user", "assistant", "tool", "event"):
             continue
         normalized = {"role": role, "content": content or ""}
         if isinstance(message, dict):
@@ -139,7 +169,7 @@ def build_conversation_history(context: LLMContext) -> str:
 
     for message in context.messages:
         role, content = _get_role_and_content(message)
-        if role in ("assistant", "user") and content:
+        if role in ("assistant", "user", "event") and content:
             lines.append(f"{role}: {content}")
 
         if not isinstance(message, dict):

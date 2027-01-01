@@ -9,18 +9,23 @@ import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.assemblyai.stt import AssemblyAISTTService
 from pipecat.services.soniox.stt import SonioxSTTService
 from websockets.protocol import State
 
-from api.services.pipecat import event_handlers
+from api.services.pipecat import event_handlers, pre_call_fetch
 from api.services.pipecat.event_handlers import register_event_handlers
 from api.services.pipecat.fallback_stt import FallbackSTTService
 from api.services.pipecat.pre_call_fetch import PreCallFetchResult
 from api.services.pipecat.termination_funnel_processor import TerminationFunnelProcessor
+from api.services.workflow import pipecat_engine_custom_tools as custom_tools
 from api.services.workflow.pipecat_engine import PipecatEngine
+from api.services.workflow.pipecat_engine_context_composer import (
+    compose_functions_for_node,
+)
 
 RUN_CONFIG = "authorized-configuration"
 
@@ -576,3 +581,63 @@ async def test_a_fetch_without_speech_terms_leaves_the_stt_alone(monkeypatch):
     await asyncio.wait_for(connected, 1)
     stt.primary._websocket.send.assert_not_awaited()
     stt.backup.queue_frame.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer,left_out",
+    [
+        ({"unavailable_tools": ["get_weather"]}, {"get_weather"}),
+        ({}, set()),
+    ],
+)
+async def test_the_model_is_not_given_a_tool_the_pre_call_named(
+    monkeypatch, sample_tools, answer, left_out
+):
+    real_client = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json=answer))
+    monkeypatch.setattr(
+        pre_call_fetch.httpx,
+        "AsyncClient",
+        lambda **_: real_client(transport=transport),
+    )
+    call = Call(
+        monkeypatch,
+        fetch_task=asyncio.create_task(
+            pre_call_fetch.execute_pre_call_fetch_result(
+                url="https://hook.example/lookup",
+                credential_uuid=None,
+                call_context_vars={},
+                workflow_id=7,
+                organization_id=7,
+            )
+        ),
+    )
+    engine = call.engine
+    engine.record_context = PipecatEngine.record_context.__get__(engine)
+    await asyncio.wait_for(await call.ready(), timeout=5)
+
+    monkeypatch.setattr(
+        custom_tools.db_client,
+        "get_tools_by_uuids",
+        AsyncMock(return_value=sample_tools),
+    )
+    engine.active_agent.llm = Mock()
+    manager = custom_tools.CustomToolManager(engine)
+    manager.get_organization_id = AsyncMock(return_value=7)
+    node = SimpleNamespace(
+        document_uuids=None,
+        tool_uuids=["a", "b", "c"],
+        out_edges=[
+            SimpleNamespace(get_function_name=lambda: "end_call", condition="Done")
+        ],
+    )
+    given = await compose_functions_for_node(
+        node=node, custom_tool_manager=manager, format_prompt=str
+    )
+    await manager.register_handlers(node.tool_uuids)
+
+    tools = {"get_weather", "book_appointment", "customer_lookup"} - left_out
+    assert {f.name for f in given} == tools | {"end_call"}
+    registered = engine.active_agent.llm.register_function.call_args_list
+    assert {c.args[0] for c in registered} == tools

@@ -1317,14 +1317,15 @@ async def test_reply_with_nothing_to_say_keeps_the_primary_voice(monkeypatch, re
 
 
 @pytest.mark.asyncio
-async def test_words_without_audio_still_switch(monkeypatch):
+async def test_words_without_audio_are_said_by_the_backup(monkeypatch):
     primary = WordsOnlyPrimary(name="PrimaryTTS", mute=True)
     harness = await build_call_harness(monkeypatch, primary)
     await llm_reply(harness, "네, 알겠습니다.")
     await eventually(
-        lambda: harness.tts.fallback_metrics["switched"] == 1,
-        what="the switch to the backup",
+        lambda: harness.backup.received_texts == ["네, 알겠습니다."],
+        what="the backup to speak the reply",
     )
+    assert harness.tts.fallback_metrics["switched"] == 1
     await harness.pipeline.cleanup()
 
 

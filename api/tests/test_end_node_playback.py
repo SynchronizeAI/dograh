@@ -532,18 +532,16 @@ async def test_prompted_end_node_generates_one_goodbye_when_transition_is_silent
 ):
     engine = llm_engine
     engine.active_agent.workflow.nodes["end"].prompt = "Say goodbye."
-
-    async def generate(_context):
-        await respond(engine, "End-node goodbye.", play=True)
-
-    engine.active_agent.run_llm = AsyncMock(side_effect=generate)
     await respond(engine, " ... ")
 
     run_llm, finishing = await call_end_transition(engine)
     try:
-        assert run_llm is False
+        # The result asks the model, on the end node's prompt.
+        assert run_llm is True
+        await asyncio.sleep(0)
+        assert not finishing.done()
+        await respond(engine, "End-node goodbye.", play=True)
         await asyncio.wait_for(finishing, 1)
-        engine.active_agent.run_llm.assert_awaited_once_with(engine.context)
         assert not engine.queued_closings
     finally:
         if not finishing.done():
@@ -552,9 +550,8 @@ async def test_prompted_end_node_generates_one_goodbye_when_transition_is_silent
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("generation", ["no_audio", "failed"])
-async def test_prompted_end_node_uses_configured_closing_if_generation_fails(
-    llm_engine, monkeypatch, generation
+async def test_prompted_end_node_uses_configured_closing_if_no_goodbye_arrives(
+    llm_engine, monkeypatch
 ):
     engine = llm_engine
     engine.active_agent.workflow.nodes["end"].prompt = "Say goodbye."
@@ -563,22 +560,16 @@ async def test_prompted_end_node_uses_configured_closing_if_generation_fails(
         "api.services.workflow.pipecat_engine.CLOSING_PLAYBACK_TIMEOUT_SECONDS",
         0.01,
     )
-    engine.active_agent.run_llm = AsyncMock(
-        side_effect=RuntimeError("generation failed")
-        if generation == "failed"
-        else None
-    )
     await respond(engine, " ... ")
 
     run_llm, finishing = await call_end_transition(engine)
     try:
-        assert run_llm is False
+        assert run_llm is True
         async with asyncio.timeout(1):
             while not engine.queued_closings:
                 await asyncio.sleep(0)
         assert len(engine.queued_closings) == 1
         assert engine.queued_closings[0].text == "Configured closing."
-        engine.active_agent.run_llm.assert_awaited_once_with(engine.context)
         engine.queued_closings[0].finish(PlaybackOutcome.PLAYED)
         await asyncio.wait_for(finishing, 1)
     finally:

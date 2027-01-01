@@ -143,6 +143,7 @@ def test_soniox_eager_turns_require_endpoint_detection_and_opt_in():
     service = create_stt_service(user_config, _audio_config())
     strategies = service.service_metadata_frame().user_turn_strategies
     assert isinstance(strategies, EagerUserTurnStrategies)
+    assert service._eager_stability_timeout == 0  # asked at VAD stop
     assert strategies.stop[0].match_policy.matches(
         "안녕하세요 여러분", "안녕하세요여러분"
     )

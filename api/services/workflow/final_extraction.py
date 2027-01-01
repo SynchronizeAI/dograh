@@ -7,6 +7,7 @@ from typing import Any
 from loguru import logger
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.openai.base_llm import BaseOpenAILLMService
+from pipecat.services.openai.responses.llm import OpenAIResponsesLLMService
 from pipecat.utils.run_context import set_current_org_id, set_current_run_id
 
 from api.db import db_client
@@ -55,7 +56,7 @@ async def _close_llm(llm: Any) -> None:
         # processor cleanup does not close it. Fallbacks own several services.
         processors = llm.processors if isinstance(llm, FallbackLLMProcessor) else [llm]
         for processor in processors:
-            if isinstance(processor, BaseOpenAILLMService):
+            if isinstance(processor, (BaseOpenAILLMService, OpenAIResponsesLLMService)):
                 try:
                     async with asyncio.timeout(5):
                         await processor._client.close()

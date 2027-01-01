@@ -21,10 +21,13 @@ from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
     CancelFrame,
+    EagerTranscriptionFrame,
     EndFrame,
     FunctionCallResultProperties,
+    InterimTranscriptionFrame,
     InterruptionFrame,
     SpeechBoundaryFrame,
+    TranscriptionFrame,
 )
 from pipecat.pipeline.worker import PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -80,6 +83,7 @@ from api.services.workflow.answer_handling import (
     ANSWER_TERMINAL_REASONS,
     handle_answer,
     opening_notice_unplayed,
+    recording_refused,
 )
 from api.services.workflow.conversation_history import (
     build_conversation_history,
@@ -166,7 +170,6 @@ class PipecatEngine:
         defer_final_extraction: bool = False,
         closing_message: str | None = None,
         closing_tts=None,
-        idle_reminder_language: str | None = None,
     ):
         self._call_worker = task
         self._is_realtime = is_realtime
@@ -215,13 +218,16 @@ class PipecatEngine:
         )
         self._call_dispositions = tuple(call_dispositions or ())
         self._closing_message, self._closing_tts = closing_message, closing_tts
-        self._idle_reminder_language = idle_reminder_language
         self._initialized = False
         self._call_disposed = False
         self._shutdown_task: asyncio.Task | None = None
         self._terminal_closing_cancelled = asyncio.Event()
         self._terminal_closing_speech: SpeechPlayback | None = None
-        self._closing_pending = self._terminal_generation_pending = False
+        self._closing_pending = False
+        # Whether an end stands that the other side can take back by speaking,
+        # and whether their words have arrived since the model was last asked.
+        self.end_wished: Node | None = None  # the end node chosen
+        self._unanswered_words = False
         self._initial_agent_startup: asyncio.Task[bool] | None = None
         self._gathered_context: dict = {}
         self._response_timeout_task: Optional[asyncio.Task] = None
@@ -259,11 +265,6 @@ class PipecatEngine:
             on_response_timeout=self._on_response_timeout,
             on_user_idle=self._on_user_idle,
             conversation_enabled=self._conversation_enabled,
-            greeting_finished=lambda: (
-                self.speech_playback.greeting is not None
-                and self.speech_playback.greeting.outcome
-                in (PlaybackOutcome.PLAYED, PlaybackOutcome.INTERRUPTED)
-            ),
             max_duration_end_task_callback=self.create_max_duration_callback(),
         )
         self.speech_playback.add_observer(self.call_monitor)
@@ -491,11 +492,22 @@ class PipecatEngine:
                     )
                     return
 
-                # Perform variable extraction before transitioning to new node
-                await self._perform_variable_extraction_if_needed(
-                    self.active_agent.current_node,
-                    run_in_background=self._run_transition_variable_extraction_in_background,
+                # An end is a wish, unless its node hears nothing more or the
+                # call listens for no silence (a text chat). A wish changes no
+                # node: the talk and its tools stand.
+                target = agent.workflow.nodes[transition_to_node]
+                at_once = target.is_end and (
+                    target.ends_at_once or self.call_monitor.user_idle_timeout <= 0
                 )
+                wish = target.is_end and not at_once
+
+                # Perform variable extraction before transitioning to new node.
+                # A wish leaves the node, which the call's end reads whole.
+                if not (target.ends_at_once or wish):
+                    await self._perform_variable_extraction_if_needed(
+                        self.active_agent.current_node,
+                        run_in_background=self._run_transition_variable_extraction_in_background,
+                    )
 
                 if not transition_is_current():
                     await function_call_params.result_callback(
@@ -512,6 +524,7 @@ class PipecatEngine:
                         transitioned = False
                         speech_queued = False
                     else:
+                        wished = self.end_wished
                         # Queue transition speech/audio before switching nodes
                         speech_type = transition_speech_type or "text"
                         speech_queued = False
@@ -526,7 +539,7 @@ class PipecatEngine:
                             speech = await self.queue_speech(
                                 recording_pk=int(transition_speech_recording_id),
                                 append_to_context=True,
-                                mute_user=True,
+                                mute_user=at_once or not target.is_end,
                             )
                             speech_queued = speech.outcome not in (
                                 PlaybackOutcome.FAILED,
@@ -537,13 +550,18 @@ class PipecatEngine:
                             speech_queued = await self.queue_text_message(
                                 transition_speech,
                                 append_to_context=True,
-                                mute_user=True,
+                                mute_user=at_once or not target.is_end,
                             )
 
+                        if target.is_end:
+                            self.end_wished = target
+                            self._mute_pipeline = at_once
                         # Set context for the new node, so that when the function call result
                         # frame is received by LLMContextAggregator and an LLM generation
                         # is done, we have updated context and functions
-                        if source_node is None:
+                        if wish:
+                            transitioned = True
+                        elif source_node is None:
                             transitioned = await self.set_node(
                                 transition_to_node,
                                 origin_visit_id=agent.visit_id,
@@ -566,51 +584,71 @@ class PipecatEngine:
                     return
 
                 next_node = agent.workflow.nodes[transition_to_node]
-                is_end_node = next_node.is_end
-                if is_end_node:
-                    # Speech in the response that called this is already the closing.
-                    spoken = self.speech_playback.latest_response(agent.llm)
-                    self._mark_call_closing()
-                    self._mute_pipeline = True
-                    self._terminal_closing_speech = spoken
+                closing = None
+                goodbye_due = False
+                if next_node.is_end:
+                    words = self.speech_playback.latest_response(agent.llm)
+                    # A wordless end asks the model for its last words, once. At
+                    # once, that takes an end node with a prompt; a refusal node
+                    # always says its own sentence.
+                    if at_once:
+                        goodbye_due = bool((next_node.prompt or "").strip()) and (
+                            next_node.ends_at_once or not words
+                        )
+                    else:
+                        goodbye_due = not (wished or words or speech_queued)
+                    if self._unanswered_words:
+                        await self._take_back_end()
+                    closing = words
+                    if at_once and goodbye_due:
+                        closing = self.speech_playback.expect_response(
+                            source=agent.llm,
+                            mute_user=True,
+                            timeout=CLOSING_PLAYBACK_TIMEOUT_SECONDS,
+                        )
 
                 async def on_context_updated() -> None:
                     """Finish an end node after its response reaches the caller."""
-                    if is_end_node:
-                        has_prompt = bool(next_node.prompt and next_node.prompt.strip())
-                        if spoken is None and has_prompt:
-                            speech = self.speech_playback.expect_response(
-                                source=agent.llm,
-                                mute_user=True,
-                                timeout=CLOSING_PLAYBACK_TIMEOUT_SECONDS,
-                            )
-                            self._terminal_closing_speech = speech
-                            self._terminal_generation_pending = True
-                            try:
-                                await agent.run_llm(self.context)
-                                await speech.wait()
-                            except Exception:
-                                logger.exception("End-node closing generation failed")
-                            finally:
-                                self._terminal_generation_pending = False
-                            if speech.outcome is not PlaybackOutcome.PLAYED:
-                                self._terminal_closing_speech = None
+                    if at_once:
+                        if closing:
+                            await closing.wait()
                         if self.agent_can_act(agent):
-                            await self.end_call_with_reason(
-                                EndTaskReason.END_CALL.value
+                            failed = closing and closing.outcome in (
+                                PlaybackOutcome.FAILED,
+                                PlaybackOutcome.TIMED_OUT,
                             )
+                            reason = EndTaskReason.END_CALL
+                            if not closing or (
+                                failed and goodbye_due and self._closing_message
+                            ):
+                                # The configured closing line, if there is one.
+                                self._mark_call_closing()
+                            elif failed:
+                                reason = EndTaskReason.PIPELINE_ERROR
+                            await self.end_call_with_reason(reason.value)
 
                 result = {"status": "done"}
+                if wish:
+                    result["call"] = "open; ends if the other side says nothing more"
+                    # The chosen node is not entered: its text goes with the answer.
+                    result["closing"] = self._format_prompt(
+                        strip_cache_boundary_marker(target.prompt or "")
+                    )
+
+                # A wish already taken back has words to answer: ask the model,
+                # which also writes what was held while this tool ran.
+                run_llm = (
+                    (goodbye_due or not self.end_wished)
+                    if next_node.is_end
+                    else False
+                    if speech_queued and not next_node.respond_immediately
+                    else None
+                )
 
                 properties = FunctionCallResultProperties(
                     # Pipecat Flows' respond_immediately: a node set to wait
                     # for the caller answers on the caller's next turn.
-                    run_llm=(
-                        False
-                        if is_end_node
-                        or (speech_queued and not next_node.respond_immediately)
-                        else None
-                    ),
+                    run_llm=run_llm,
                     on_context_updated=on_context_updated,
                 )
 
@@ -660,6 +698,8 @@ class PipecatEngine:
             name,
             transition_func,
             is_node_transition=True,
+            # An end that hears nothing more is not talked out of.
+            survives_interruption=agent.workflow.nodes[transition_to_node].ends_at_once,
         )
 
     async def _register_knowledge_base_function(
@@ -981,10 +1021,15 @@ class PipecatEngine:
             task.cancel()
         if pending:
             await asyncio.gather(*(task for task, _ in pending), return_exceptions=True)
-        skipped = opening_notice_unplayed(self._gathered_context) or call_status in (
-            EndTaskReason.PIPELINE_ERROR.value,
-            EndTaskReason.VOICEMAIL_DETECTED.value,
-            *ANSWER_TERMINAL_REASONS,
+        skipped = (
+            opening_notice_unplayed(self._gathered_context)
+            or recording_refused(self._gathered_context)
+            or call_status
+            in (
+                EndTaskReason.PIPELINE_ERROR.value,
+                EndTaskReason.VOICEMAIL_DETECTED.value,
+                *ANSWER_TERMINAL_REASONS,
+            )
         )
         requests = [request for _, request in pending] if not skipped else []
         current = self._snapshot_extraction_request(self.active_agent.current_node)
@@ -1195,6 +1240,8 @@ class PipecatEngine:
         nodes_visited = self._gathered_context.setdefault("nodes_visited", [])
         if node.name not in nodes_visited:
             nodes_visited.append(node.name)
+        if node.is_end and node.ends_at_once:
+            self._gathered_context["recording_refused"] = True
 
         # Send node transition event if callback is provided
         if emit_transition_event and self._node_transition_callback:
@@ -1222,7 +1269,11 @@ class PipecatEngine:
 
         # Summarize context in background after non-start node transitions
         # to clean up tool calls from previous nodes
-        if previous_node_id is not None and self._context_summarization_manager:
+        if (
+            previous_node_id is not None
+            and self._context_summarization_manager
+            and not node.ends_at_once
+        ):
             await self._context_summarization_manager.start()
         return True
 
@@ -1639,6 +1690,11 @@ class PipecatEngine:
             if tag and tag not in call_tags:
                 call_tags.append(tag)
 
+    async def _take_back_end(self) -> None:
+        """The other side spoke after the wish to end: the talk goes on."""
+        if not self._mute_pipeline:
+            self.end_wished = None
+
     async def end_call_with_reason(
         self, call_status: str, abort_immediately: bool = False
     ):
@@ -1781,6 +1837,10 @@ class PipecatEngine:
                     if name not in ENGINE_OWNED_CONTEXT_KEYS:
                         self._gathered_context.pop(name, None)
 
+        if self.end_wished:
+            visited = self._gathered_context.setdefault("nodes_visited", [])
+            visited.append(self.end_wished.name)
+
         # The call status is the observed termination mechanism. It is never
         # generated by an LLM.
         self._gathered_context[CALL_STATUS_CONTEXT_KEY] = call_status
@@ -1816,7 +1876,9 @@ class PipecatEngine:
             await self._defer_terminal_extraction(
                 call_status, should_extract_disposition
             )
-        elif not notice_unplayed and call_status not in (
+        elif not (
+            notice_unplayed or recording_refused(self._gathered_context)
+        ) and call_status not in (
             EndTaskReason.PIPELINE_ERROR.value,
             EndTaskReason.VOICEMAIL_DETECTED.value,
             *ANSWER_TERMINAL_REASONS,
@@ -2055,6 +2117,15 @@ class PipecatEngine:
         Returns:
             True if the user should be muted, False otherwise.
         """
+        if isinstance(
+            frame,
+            (TranscriptionFrame, InterimTranscriptionFrame, EagerTranscriptionFrame),
+        ) and frame.text.strip():
+            self._unanswered_words = True
+            self.call_monitor.quiet_since = time.monotonic()
+            if self.end_wished:
+                await self._take_back_end()
+
         # Track bot speaking state from frames
         if isinstance(frame, BotStartedSpeakingFrame):
             self._bot_is_speaking = True
@@ -2064,6 +2135,10 @@ class PipecatEngine:
         # Always mute if pipeline is shutting down
         if self._mute_pipeline:
             return True
+
+        # Nothing else mutes a person the AI wished to hang up on.
+        if self.end_wished:
+            return False
 
         # Mute while queued speech (transition/tool message) is pending or playing
         if self.speech_playback.mutes_user:
@@ -2112,9 +2187,10 @@ class PipecatEngine:
         return await self.drain_call_pipeline()
 
     async def _on_user_idle(self, attempt: int) -> None:
-        await engine_callbacks.handle_user_idle(
-            self, self.call_monitor.user_aggregator, attempt
-        )
+        if self.end_wished:
+            await self.end_call_with_reason(EndTaskReason.END_CALL.value)
+            return
+        await engine_callbacks.handle_user_idle(self, self.call_monitor.user_aggregator)
 
     def create_max_duration_callback(self):
         """
@@ -2421,7 +2497,7 @@ class PipecatEngine:
         coordinator = self._transfer_coordinator
         if not self.agent_can_act(runtime):
             return False
-        if self._closing_pending and not self._terminal_generation_pending:
+        if self._closing_pending:
             return False
         return not self.transfer_in_progress or coordinator.phase is TransferPhase.OPENING
 
@@ -2664,6 +2740,22 @@ class PipecatEngine:
         if not self.owns_generation(visit_id):
             return
         self._current_llm_generation_reference_text += text
+
+    async def tell_unheard(self, _aggregator, message) -> None:
+        """Put what of an interrupted answer was not played before the model."""
+        written = self._current_llm_generation_reference_text
+        self._current_llm_generation_reference_text = ""
+        heard = message.content
+        if not message.interrupted or written.split() == heard.split():
+            return
+        if written.strip():
+            self.context.add_message(
+                {
+                    "role": "developer",
+                    "content": "Your last answer was cut off before all of it was "
+                    f'played. You wrote: "{written}" Played to them: "{heard}"',
+                }
+            )
 
     def is_call_disposed(self):
         """Check whether a call has been disposed by the engine"""

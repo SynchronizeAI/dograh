@@ -14,7 +14,12 @@ import re
 from typing import TYPE_CHECKING
 
 from loguru import logger
+from pipecat.frames.frames import (
+    LLMMessagesAppendFrame,
+)
 from pipecat.utils.enums import EndTaskReason
+
+from api.services.workflow.conversation_history import SilenceMessage
 
 if TYPE_CHECKING:
     from api.services.workflow.pipecat_engine import PipecatEngine
@@ -25,39 +30,13 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 
 
-async def handle_user_idle(engine: "PipecatEngine", _aggregator, attempt: int) -> None:
-    """Execute the monitor's idle decision; timing and retry state live there."""
-    logger.info(f"Handling user_idle, attempt: {attempt}")
-    if attempt > 1:
-        await engine.end_call_with_reason(
-            EndTaskReason.USER_IDLE_MAX_DURATION_EXCEEDED.value
-        )
-        return
-    language = (engine._idle_reminder_language or "en").casefold()
-    content = (
-        "여보세요, 듣고 계세요?"
-        if language.startswith("ko")
-        else "Hello, are you still there?"
+async def handle_user_idle(engine: "PipecatEngine", aggregator) -> None:
+    """Tell the model how long the line has been silent; what follows is its choice."""
+    seconds = engine.call_monitor.seconds_quiet()
+    logger.info(f"Handling user_idle, quiet for {seconds} seconds")
+    await aggregator.push_frame(
+        LLMMessagesAppendFrame([SilenceMessage(seconds)], run_llm=True)
     )
-    if engine._is_realtime:
-        speech = engine.speech_playback.expect_response(
-            source=engine.active_agent.llm,
-            interrupt_on_user_speech=True,
-        )
-        speech.manage_text = False
-        await engine.active_agent.speak(
-            content, append_to_context=True, persist_to_logs=False
-        )
-    else:
-        speech = await engine.queue_speech(
-            content,
-            append_to_context=True,
-            persist_to_logs=False,
-            interrupt_on_user_speech=True,
-        )
-    if not await speech.wait():
-        engine.call_monitor.cancel()
-        engine.call_monitor.resume()
 
 
 # ---------------------------------------------------------------------------
@@ -103,6 +82,7 @@ def create_generation_started_callback(
         logger.debug("LLM generation started in callback processor")
         # Clear reference text from previous generation
         engine._current_llm_generation_reference_text = ""
+        engine._unanswered_words = False
 
     return handle_generation_started
 

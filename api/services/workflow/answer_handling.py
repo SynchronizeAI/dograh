@@ -36,6 +36,11 @@ def opening_notice_unplayed(context: dict | None) -> bool:
     return (context or {}).get("opening_notice") in ("pending", "failed")
 
 
+def recording_refused(context: dict | None) -> bool:
+    """The call reached its refusal end: only the closing sentence goes to a model."""
+    return (context or {}).get("recording_refused") is True
+
+
 async def _speak(
     engine: "PipecatEngine",
     message: AnswerMessage,

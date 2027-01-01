@@ -805,8 +805,8 @@ class PipecatEngine:
         if greeting and greeting[0] == "text":
             result["opening"] = greeting[1]
             result["call"] = (
-                "A recorded menu heard the opening; whoever answers after it has "
-                "not heard who is calling or that the call is recorded."
+                "The opening was said before the keys were pressed; whoever answers "
+                "after them has not heard it."
             )
         # Nothing to say until the menu, or whoever follows it, is heard.
         await params.result_callback(
@@ -1163,11 +1163,11 @@ class PipecatEngine:
             await self._register_knowledge_base_function(
                 node.document_uuids, agent=agent
             )
-        # Only a line that can press keys, and confirm it, offers them.
-        placed_call = getattr(self._transport_output, "sends_dtmf", False) and (
-            self._call_context_vars.get("direction") == "outbound"
+        # Whoever placed the call says whether its line can press keys.
+        can_press = getattr(self._transport_output, "sends_dtmf", False) and (
+            str(self._call_context_vars.get("can_press_keys")).lower() == "true"
         )
-        if placed_call and not node.is_end:
+        if can_press and not node.is_end:
             agent.llm.register_function(
                 "press_keys",
                 agent.bind_tool(self, self._press_keys),
@@ -1186,7 +1186,7 @@ class PipecatEngine:
             node=node,
             custom_tool_manager=manager,
             format_prompt=self._format_prompt,
-            placed_call=placed_call,
+            can_press_keys=can_press,
         )
         # As in Pipecat Flows, a node's functions replace the previous node's:
         # a handler the new node does not offer can no longer be called.

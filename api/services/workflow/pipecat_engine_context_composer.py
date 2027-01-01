@@ -99,7 +99,7 @@ async def compose_functions_for_node(
     node: "Node",
     custom_tool_manager: Optional["CustomToolManager"],
     format_prompt: Callable[[str], str] = lambda text: text,
-    placed_call: bool = False,
+    can_press_keys: bool = False,
 ) -> list[FunctionSchema]:
     """Compose the function/tool schemas for a workflow node.
 
@@ -135,8 +135,7 @@ async def compose_functions_for_node(
         )
         functions.extend(custom_tool_schemas)
 
-    # A recorded menu can only answer a call this side placed.
-    if placed_call and not node.is_end:
+    if can_press_keys and not node.is_end:
         functions.append(
             get_function_schema(
                 "press_keys",

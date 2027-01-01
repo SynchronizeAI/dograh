@@ -1,4 +1,4 @@
-"""A placed call gets through a recorded menu by pressing keys."""
+"""A call whose line can press keys gets through a recorded menu."""
 
 import pytest
 from pipecat.tests import MockLLMService
@@ -15,9 +15,10 @@ def press(keys):
     )
 
 
-async def menu_call(steps, direction="outbound", line=True, confirmed=True):
+async def menu_call(steps, said="true", line=True, confirmed=True):
     call = scripted(steps)
-    call.engine._call_context_vars["direction"] = direction
+    if said is not None:
+        call.engine._call_context_vars["can_press_keys"] = said
     call.engine.active_agent.workflow.nodes["talk"].greeting = OPENING
     call.pressed, call.tools = [], []
     generate = call.model.get_chat_completions
@@ -58,7 +59,7 @@ async def test_keys_are_pressed_and_the_next_turn_waits_for_the_line():
 
     assert "press_keys" in call.tools[0]
     assert call.pressed == ["1#"]
-    assert OPENING in results(call)[0] and "not heard" in results(call)[0]
+    assert OPENING in results(call)[0] and "has not heard" in results(call)[0]
     # Pressing asks for no reply: the next request is the silence after it.
     assert notes(call.asked[2])
 
@@ -81,8 +82,8 @@ async def test_keys_the_line_did_not_confirm_are_not_claimed():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("placed", [{"direction": "inbound"}, {"line": False}])
-async def test_no_keys_without_a_placed_call_on_a_line_that_presses(placed):
-    call, _ = await menu_call([text(""), text("")], **placed)
+@pytest.mark.parametrize("given", [{"said": None}, {"said": "false"}, {"line": False}])
+async def test_no_keys_unless_the_call_says_its_line_can_press(given):
+    call, _ = await menu_call([text(""), text("")], **given)
 
     assert call.tools and all("press_keys" not in tools for tools in call.tools)

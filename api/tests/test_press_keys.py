@@ -101,9 +101,9 @@ async def test_what_is_no_key_is_not_pressed():
 async def test_keys_the_line_did_not_confirm_are_not_claimed():
     call, _ = await menu_call([text(""), press("1"), text("")], confirmed=False)
 
-    assert "not_sent" in results(call)[0] and OPENING not in results(call)[0]
+    assert "unconfirmed" in results(call)[0] and OPENING not in results(call)[0]
     # The model is asked at once, with that answer in view.
-    assert "not_sent" in str(call.asked[2])
+    assert "unconfirmed" in str(call.asked[2])
 
 
 @pytest.mark.asyncio

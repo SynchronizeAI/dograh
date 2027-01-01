@@ -797,8 +797,8 @@ class PipecatEngine:
         if not await self._transport_output.send_dtmf(
             buttons, DTMF_CONFIRM_SECONDS
         ):
-            error = "The line did not confirm the keys, so they may not have gone out."
-            await params.result_callback({"status": "not_sent", "error": error})
+            note = "The line did not confirm the keys."
+            await params.result_callback({"status": "unconfirmed", "note": note})
             return
         result = {"status": "sent"}
         if greeting := self.get_start_greeting():

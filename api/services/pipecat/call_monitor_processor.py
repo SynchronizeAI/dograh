@@ -125,6 +125,7 @@ class CallMonitorProcessor(FrameProcessor):
             self.user_aggregator = aggregator
             aggregator.add_event_handler("on_user_turn_started", self._user_started)
             aggregator.add_event_handler("on_user_turn_stopped", self._user_stopped)
+            aggregator.add_event_handler("on_words_over_bot", self._words_written_over_bot)
             aggregator.user_turn_controller.add_event_handler(
                 "on_user_turn_inference_triggered", self._user_inference_requested
             )
@@ -142,6 +143,9 @@ class CallMonitorProcessor(FrameProcessor):
             self.user_aggregator.remove_event_handler(
                 "on_user_turn_stopped", self._user_stopped
             )
+            self.user_aggregator.remove_event_handler(
+                "on_words_over_bot", self._words_written_over_bot
+            )
             self.user_aggregator.user_turn_controller.remove_event_handler(
                 "on_user_turn_inference_triggered", self._user_inference_requested
             )
@@ -153,8 +157,9 @@ class CallMonitorProcessor(FrameProcessor):
     def _turn_reported(self, _controller, strategy, _params) -> None:
         self._words_over_bot = getattr(strategy, "over_bot", False)
         self._empty_reply_answers = self._words_over_bot
-        if self._words_over_bot:
-            self.user_aggregator.context.add_message(OverSpeechMessage())
+
+    def _words_written_over_bot(self, aggregator) -> None:
+        aggregator.context.add_message(OverSpeechMessage())
 
     def _user_started(self, _aggregator=None, *_args) -> None:
         if not self._user_turn_active:

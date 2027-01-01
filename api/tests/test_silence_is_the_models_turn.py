@@ -38,12 +38,13 @@ def text(words):
 def scripted(steps, **kwargs):
     """A call whose model records what each of its requests was asked to read."""
     call = Call(steps, idle=IDLE, **kwargs)
-    call.asked, call.asked_at = [], []
+    call.asked, call.asked_at, call.may_think = [], [], []
     generate = call.model.get_chat_completions
 
     async def record(context):
         call.asked.append([dict(m) for m in context.get_messages()])
         call.asked_at.append(time.monotonic())
+        call.may_think.append(getattr(call.model, "silence_asked", lambda: False)())
         return await generate(context)
 
     call.model.get_chat_completions = record
@@ -209,6 +210,18 @@ async def test_words_said_during_the_models_silent_turn_are_answered():
 
     assert call.heard == ["잠깐만요 지금 받았어요"]
     assert "네, 말씀하세요." in "".join(call.said)
+    # The silent turn may think; the turn that answers the person does not.
+    assert call.may_think[:3] == [False, True, False]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [False, True], ids=["plain", "behind_fallback"])
+async def test_the_follow_up_after_a_tool_on_a_silent_line_may_think_too(wrapped):
+    call = scripted([text(OPENING), end_call(None), text("")], wrapped=wrapped)
+
+    await call.run()
+
+    assert call.may_think == [False, True, True]
 
 
 def behind_stand_in(steps):

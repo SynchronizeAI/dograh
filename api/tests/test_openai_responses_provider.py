@@ -56,6 +56,19 @@ def test_fast_mode_is_asked_for_only_when_configured():
         _service(use_responses_api=True, service_tier="ultrafast")
 
 
+def test_only_a_silent_turn_thinks_before_it_answers():
+    service = _service(use_responses_api=True)
+    asked = {"input": [{"role": "user", "content": "삐."}]}
+    spoken = service._build_response_params(asked)
+    service.silence_asked = lambda: True
+    silent = service._build_response_params(asked)
+
+    assert spoken["reasoning"] == {"effort": "none"} and "include" not in spoken
+    assert silent["reasoning"] == {"effort": "low"}
+    assert silent["include"] == ["reasoning.encrypted_content"]
+    assert silent["input"] == spoken["input"]
+
+
 @pytest.mark.asyncio
 async def test_a_tool_is_answered_over_one_connection():
     requests, connections, answered = [], [], []

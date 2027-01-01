@@ -124,6 +124,8 @@ class FallbackLLMProcessor(LLMService):
         super().__init__(settings=primary._settings)
         self.primary = primary
         self.silence_asked = lambda: False  # the call monitor knows
+        for service in services:
+            service.silence_asked = lambda: self.silence_asked()
         self._services = services
         self._first_output_timeout_secs = first_output_timeout_secs
         self._fallback_metrics = {"started": 0, "won": 0}

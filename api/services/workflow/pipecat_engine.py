@@ -224,10 +224,9 @@ class PipecatEngine:
         self._terminal_closing_cancelled = asyncio.Event()
         self._terminal_closing_speech: SpeechPlayback | None = None
         self._closing_pending = False
-        # The node left by an end the other side can still take back by speaking,
-        # whether their words have arrived since the model was last asked, and
-        # the closing they have already been played.
-        self._end_wished_from: Node | None = None
+        # Whether an end stands that the other side can take back by speaking,
+        # and whether their words have arrived since the model was last asked.
+        self.end_wished = False
         self._unanswered_words = False
         self._initial_agent_startup: asyncio.Task[bool] | None = None
         self._gathered_context: dict = {}
@@ -493,8 +492,18 @@ class PipecatEngine:
                     )
                     return
 
-                # Perform variable extraction before transitioning to new node
-                if not agent.workflow.nodes[transition_to_node].ends_at_once:
+                # An end is a wish, unless its node hears nothing more or the
+                # call listens for no silence (a text chat). A wish changes no
+                # node: the talk and its tools stand.
+                target = agent.workflow.nodes[transition_to_node]
+                at_once = target.is_end and (
+                    target.ends_at_once or self.call_monitor.user_idle_timeout <= 0
+                )
+                wish = target.is_end and not at_once
+
+                # Perform variable extraction before transitioning to new node.
+                # A wish leaves the node, which the call's end reads whole.
+                if not (target.ends_at_once or wish):
                     await self._perform_variable_extraction_if_needed(
                         self.active_agent.current_node,
                         run_in_background=self._run_transition_variable_extraction_in_background,
@@ -515,13 +524,7 @@ class PipecatEngine:
                         transitioned = False
                         speech_queued = False
                     else:
-                        # An end is a wish, unless its node hears nothing more
-                        # or the call listens for no silence (a text chat).
-                        target = agent.workflow.nodes[transition_to_node]
-                        at_once = target.is_end and (
-                            target.ends_at_once
-                            or self.call_monitor.user_idle_timeout <= 0
-                        )
+                        wished = self.end_wished
                         # Queue transition speech/audio before switching nodes
                         speech_type = transition_speech_type or "text"
                         speech_queued = False
@@ -551,12 +554,14 @@ class PipecatEngine:
                             )
 
                         if target.is_end:
-                            self._end_wished_from = source_node
+                            self.end_wished = True
                             self._mute_pipeline = at_once
                         # Set context for the new node, so that when the function call result
                         # frame is received by LLMContextAggregator and an LLM generation
                         # is done, we have updated context and functions
-                        if source_node is None:
+                        if wish:
+                            transitioned = True
+                        elif source_node is None:
                             transitioned = await self.set_node(
                                 transition_to_node,
                                 origin_visit_id=agent.visit_id,
@@ -583,13 +588,15 @@ class PipecatEngine:
                 goodbye_due = False
                 if next_node.is_end:
                     words = self.speech_playback.latest_response(agent.llm)
-                    # A wordless end asks the model, which has the talk so far
-                    # and says a goodbye or nothing. A refusal node always
-                    # says its own sentence.
-                    goodbye_due = bool((next_node.prompt or "").strip()) and (
-                        next_node.ends_at_once
-                        or not (words or (speech_queued and not at_once))
-                    )
+                    # A wordless end asks the model for its last words, once. At
+                    # once, that takes an end node with a prompt; a refusal node
+                    # always says its own sentence.
+                    if at_once:
+                        goodbye_due = bool((next_node.prompt or "").strip()) and (
+                            next_node.ends_at_once or not words
+                        )
+                    else:
+                        goodbye_due = not (wished or words or speech_queued)
                     if self._unanswered_words:
                         await self._take_back_end()
                     closing = words
@@ -621,7 +628,7 @@ class PipecatEngine:
                             await self.end_call_with_reason(reason.value)
 
                 result = {"status": "done"}
-                if next_node.is_end and not at_once:
+                if wish:
                     result["call"] = "open; ends if the other side says nothing more"
 
                 # A wish already taken back has words to answer: ask the model,
@@ -1679,18 +1686,10 @@ class PipecatEngine:
             if tag and tag not in call_tags:
                 call_tags.append(tag)
 
-    @property
-    def end_wished(self) -> bool:
-        return self._end_wished_from is not None
-
     async def _take_back_end(self) -> None:
         """The other side spoke after the wish to end: the talk goes on."""
-        if self._mute_pipeline:
-            return
-        async with self._node_transition_lock:
-            source, self._end_wished_from = self._end_wished_from, None
-            if source and self._shutdown_task is None:
-                await self.set_node(source.id)
+        if not self._mute_pipeline:
+            self.end_wished = False
 
     async def end_call_with_reason(
         self, call_status: str, abort_immediately: bool = False

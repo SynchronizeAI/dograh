@@ -684,8 +684,9 @@ async def test_a_refused_call_is_not_read_again(wrapped, refusal):
     final = call.engine.final_extraction_logs()["final_extraction"]
     assert "".join(call.said) == GOODBYE
     assert context.get("recording_refused", False) is refusal
-    assert extraction.await_count == (0 if refusal else 1)
-    assert final["requests"] == []
+    # A wished end leaves the node: the call's end reads it, once and whole.
+    assert extraction.await_count == 0
+    assert [r["node_id"] for r in final["requests"]] == ([] if refusal else ["talk"])
     assert bool(final["disposition"]["options"]) is not refusal
     assert call.engine.final_extraction_metadata()["status"] == (
         "skipped" if refusal else "pending"
@@ -723,3 +724,85 @@ async def test_extraction_reads_an_answer_that_arrived_after_more_talk():
     assert f"event: {NOTE}" in history
     assert "empty reply" not in history
     assert any(NOTE in str(m.get("content")) for m in call.context.get_messages())
+
+
+def asked(call):
+    """What each request to the model was given: its prompt, tools and talk."""
+    requests = []
+    generate = call.model.get_chat_completions
+
+    async def record(context):
+        requests.append(
+            (
+                call.model._settings.system_instruction,
+                [tool.name for tool in context.tools.standard_tools],
+                [dict(m) for m in context.get_messages()],
+            )
+        )
+        return await generate(context)
+
+    call.model.get_chat_completions = record
+    return requests
+
+
+@pytest.mark.asyncio
+async def test_a_wordless_end_is_asked_once_for_its_last_words_with_the_whole_call():
+    call = Call([end_call(None), MockLLMService.create_text_chunks(GOODBYE)])
+    requests = asked(call)
+
+    context = await call.run()
+
+    [first, last] = [(prompt, tools) for prompt, tools, _ in requests]
+    assert first == last and last[0].startswith("talk")
+    assert last[1] == ["end_call"]
+    assert "".join(call.said) == GOODBYE
+    assert context["call_status"] == EndTaskReason.END_CALL.value
+
+
+@pytest.mark.asyncio
+async def test_an_end_said_with_words_is_one_request():
+    call = Call([end_call(GOODBYE)])
+    requests = asked(call)
+
+    await call.run()
+
+    assert len(requests) == 1
+    assert "".join(call.said) == GOODBYE
+
+
+@pytest.mark.asyncio
+async def test_a_wish_that_already_stands_asks_for_no_further_turn():
+    call = Call([end_call(None), end_call(None)])
+    requests = asked(call)
+
+    context = await call.run()
+
+    assert len(requests) == 2
+    assert context["call_status"] == EndTaskReason.END_CALL.value
+
+
+@pytest.mark.asyncio
+async def test_a_mailbox_that_is_ended_without_a_word_is_still_told_why():
+    reason = "주문하신 지갑이 나왔다고 알려 드려요."
+    # Nothing to the opening, the announcement and the beep; then silence.
+    call = Call(
+        [
+            *[MockLLMService.create_text_chunks("")] * 3,
+            end_call(None),
+            MockLLMService.create_text_chunks(GOODBYE),
+        ],
+        wrapped=True,
+    )
+    call.engine.active_agent.workflow.nodes["talk"].prompt = reason
+    requests = asked(call)
+
+    async def mailbox(call):
+        await call.hears("연결이 되지 않아 음성사서함으로 연결됩니다")
+        await call.hears("삐 소리 후 말씀해 주세요")
+
+    await call.run(mailbox)
+
+    prompt, _, messages = requests[-1]
+    assert prompt.startswith(reason)
+    assert any(str(m.get("content")).startswith(NOTE) for m in messages)
+    assert "".join(call.said) == GOODBYE

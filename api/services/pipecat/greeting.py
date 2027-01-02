@@ -14,6 +14,7 @@ from api.services.pipecat.speech_playback import (
 from pipecat.frames.frames import (
     Frame,
     InterimTranscriptionFrame,
+    LLMContextAssistantTurnFrame,
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
     StartFrame,
@@ -26,12 +27,14 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMUserAggregator,
     UserTurnStoppedMessage,
 )
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.turns.types import ProcessFrameResult
 from pipecat.turns.user_start import MinWordsUserTurnStartStrategy
 from pipecat.turns.user_start.base_user_turn_start_strategy import (
     BaseUserTurnStartStrategy,
 )
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
+from pipecat.utils.time import time_now_iso8601
 
 
 def _trigrams(text: str) -> set[str]:
@@ -355,6 +358,15 @@ class GreetingController:
             message = {"role": "assistant", "content": text}
             context.add_message(message)
             self._greeting_message = (speech, message)
+            # Written past the assistant aggregator, which is what tells the
+            # recognizer what the caller was said.
+            if self._user and speech.outcome is not PlaybackOutcome.CLOSED:
+                turn = LLMContextAssistantTurnFrame(
+                    text=text, timestamp=time_now_iso8601()
+                )
+                self._user.create_task(
+                    self._user.push_frame(turn, FrameDirection.UPSTREAM)
+                )
         logger.bind(**speech.log_context).info(
             "Greeting finished: speech_id={} outcome={} first_output_at={} played_ms={}",
             speech.id,

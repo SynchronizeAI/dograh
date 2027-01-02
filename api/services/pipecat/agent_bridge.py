@@ -20,6 +20,7 @@ from pipecat.frames.frames import (
     InputAudioRawFrame,
     InterruptionFrame,
     InterruptionWorkerFrame,
+    LLMContextAssistantTurnFrame,
     LLMContextFrame,
     MetricsFrame,
     OutputTransportMessageUrgentFrame,
@@ -56,6 +57,8 @@ CALL_FRAMES = (
     MetricsFrame,
     ErrorFrame,
     OutputTransportMessageUrgentFrame,
+    # What the caller was said, on its way back to the recognizer.
+    LLMContextAssistantTurnFrame,
 )
 AGENT_EDGE_EXCLUDED_FRAMES = TEED_FRAMES + (ErrorFrame,)
 

@@ -25,6 +25,7 @@ async def test_hook_keeps_model_overrides_separate_and_sends_stable_run_key(
         },
         "model_overrides": {"tts": {"settings": {"voice": "Alice"}}},
         "speech_terms": "Acme Roofing,Jane Doe",
+        "speech_text": "Acme builds roofs.",
     }
     if nested:
         response_data = {"call_inbound": response_data}
@@ -62,6 +63,7 @@ async def test_hook_keeps_model_overrides_separate_and_sends_stable_run_key(
     }
     assert result.model_overrides == {"tts": {"settings": {"voice": "Alice"}}}
     assert result.speech_terms == "Acme Roofing,Jane Doe"
+    assert result.speech_text == "Acme builds roofs."
     assert result.outcome == "completed"
     assert isinstance(result.elapsed_ms, int) and result.elapsed_ms >= 0
     assert requests[0].headers["Idempotency-Key"] == "dograh-pre-call-51"

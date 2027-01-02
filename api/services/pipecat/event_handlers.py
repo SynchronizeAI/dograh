@@ -185,10 +185,11 @@ def register_event_handlers(
         keyterms = [
             term.strip() for term in terms if isinstance(term, str) and term.strip()
         ] if isinstance(terms, list) else []
-        if stt is not None and (keyterms or fetched.speech_general):
+        text = fetched.speech_text if isinstance(fetched.speech_text, str) else ""
+        if stt is not None and (keyterms or fetched.speech_general or text):
             try:
-                await apply_stt_keyterms(stt, keyterms, fetched.speech_general)
-                logger.info(f"STT sent: {len(keyterms)} terms, {len(fetched.speech_general)} facts")
+                await apply_stt_keyterms(stt, keyterms, fetched.speech_general, text)
+                logger.info(f"STT sent: {len(keyterms)} terms, {len(fetched.speech_general)} facts, {len(text)} text characters")
             except Exception as e:
                 logger.warning(f"Pre-call speech terms not applied: {type(e).__name__}")
         if fetched.model_overrides is None:

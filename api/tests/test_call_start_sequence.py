@@ -524,6 +524,7 @@ async def test_pre_call_speech_terms_reach_the_running_stt_without_holding_the_o
         PreCallFetchResult(
             initial_context={"customer": "after"},
             speech_terms=raw_terms if as_json_list else ",".join(raw_terms),
+            speech_text="Acme builds roofs.",
             speech_general={
                 "business name": "Acme Plumbing",
                 "service area": "Seoul",
@@ -539,6 +540,7 @@ async def test_pre_call_speech_terms_reach_the_running_stt_without_holding_the_o
     await asyncio.wait_for(connected, 1)
     # Only the recognizer hears them: no prompt variable, nothing kept with the run.
     assert "speech_terms" not in call.engine._call_context_vars
+    assert "speech_text" not in call.engine._call_context_vars
     assert "speech_terms" not in call.persist.await_args.kwargs["initial_context"]
     terms = ["Acme Roofing", "Jane Doe", *many]
     # AssemblyAI live, up to the 100 it takes.
@@ -552,6 +554,7 @@ async def test_pre_call_speech_terms_reach_the_running_stt_without_holding_the_o
     [(update,)] = [c.args for c in stt.backup.queue_frame.await_args_list]
     context = update.delta.context
     assert context.terms == terms
+    assert context.text == "Acme builds roofs."
     assert [(item.key, item.value) for item in context.general] == [
         ("business name", "Acme Plumbing"),
         ("service area", "Seoul"),

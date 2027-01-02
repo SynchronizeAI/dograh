@@ -796,7 +796,10 @@ def get_stt_settings_update(
 
 
 async def apply_stt_keyterms(
-    stt: STTService, keyterms: list[str], general: dict[str, str] | None = None
+    stt: STTService,
+    keyterms: list[str],
+    general: dict[str, str] | None = None,
+    text: str = "",
 ) -> None:
     """Boost one call's terms on its running STT, a fallback's backup included.
 
@@ -827,6 +830,7 @@ async def apply_stt_keyterms(
             updates = {
                 "terms": keyterms or base.terms,
                 "general": general_items or base.general,
+                "text": text or base.text,
             }
             context = base.model_copy(update=updates)
             await service.queue_frame(

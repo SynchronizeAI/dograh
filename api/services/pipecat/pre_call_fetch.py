@@ -42,9 +42,10 @@ class PreCallFetchResult:
     # It is validated where it is applied, after the caller is connected, so
     # a malformed value is rejected there rather than failing the fetch.
     model_overrides: Any = None
-    # The hook's `speech_terms`, beside `initial_context`:
+    # The hook's `speech_terms` and `speech_text`, beside `initial_context`:
     # the recognizer's alone, so no call variable and nothing kept with the run.
     speech_terms: Any = None
+    speech_text: Any = None
     speech_general: dict[str, str] = field(default_factory=dict)
     # Sync fork: Dograh builds a call's tools only from each node's fixed `tool_uuids`,
     # so the hook cannot say which of them do not apply to this call. These names are those.
@@ -239,6 +240,7 @@ async def execute_pre_call_fetch_result(
                         response_data, "model_overrides"
                     ),
                     speech_terms=_extract_beside_context(response_data, "speech_terms"),
+                    speech_text=_extract_beside_context(response_data, "speech_text"),
                     speech_general=_extract_speech_general(initial_context_vars),
                     outcome="completed",
                 )
